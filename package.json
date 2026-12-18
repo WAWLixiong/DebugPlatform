@@ -1,0 +1,29 @@
+{
+  "name": "herdr-issue-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Distributed AI issue localization platform built on herdr-core (hc)",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "node --watch packages/server/src/index.ts",
+    "dev:web": "npm --workspace @platform/web run dev",
+    "build": "node scripts/build-web.mjs",
+    "start": "node packages/server/src/index.ts",
+    "typecheck": "tsc -p packages/server/tsconfig.json --noEmit && tsc -p packages/web/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "verify:hc": "node scripts/verify-hc.mjs",
+    "install-templates": "node scripts/install-templates.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
+    "rollup": "npm:@rollup/wasm-node@^4.71.1",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

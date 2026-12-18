@@ -1,0 +1,38 @@
+{
+  "host": "127.0.0.1",
+  "port": 8790,
+  "hcPath": "hc",
+  "hcSession": null,
+  "hcSchemaPath": "hc-schema.json",
+  "hcExpectedVersion": "0.1.23",
+  "dataDir": "data",
+  "dbPath": "data/platform.db",
+  "storageDir": "data/objects",
+  "backupDir": "data/backups",
+  "workspaceRoot": ".herdr-issue-platform/workspaces",
+  "defaultAgent": "opencode",
+  "agents": {
+    "opencode": { "displayName": "OpenCode", "command": "opencode", "args": [] },
+    "claude": { "displayName": "Claude Code", "command": "claude", "args": [] },
+    "shell": { "displayName": "Shell Agent", "command": "sh", "args": [] }
+  },
+  "maxAttachmentBytes": 1073741824,
+  "maxActiveExecutions": 16,
+  "defaultExecutionTimeoutSec": 1800,
+  "maxAttempts": 2,
+  "leaseSeconds": 120,
+  "summaryMode": "agent",
+  "summaryTimeoutSec": 180,
+  "allowRegistration": true,
+  "seedAdmin": {
+    "username": "admin",
+    "password": "admin123",
+    "displayName": "平台管理员"
+  },
+  "retentionDays": 30,
+  "backupIntervalHours": 24,
+  "schedulerIntervalMs": 2000,
+  "machineRefreshIntervalMs": 30000,
+  "alertCheckIntervalMs": 15000,
+  "maxTaskExecutionCount": 6
+}
