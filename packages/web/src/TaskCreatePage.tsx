@@ -36,11 +36,13 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingTask, setLoadingTask] = useState(isEdit);
+  const [editingStatus, setEditingStatus] = useState<string | null>(null);
   const [idempotencyKey] = useState<string>(() => newIdempotencyKey());
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [repoRows, setRepoRows] = useState<RepoRow[]>([{ ...EMPTY_REPO_ROW }]);
 
   const maxBytes = me.config.maxAttachmentBytes;
+  const isCancelledEdit = isEdit && editingStatus === "cancelled";
 
   useEffect(() => {
     if (!taskId) return;
@@ -52,10 +54,11 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
       .then((detail) => {
         if (cancelled) return;
         const task = detail.task;
-        if (task.status !== "draft") {
-          setLoadError("只有草稿状态的任务可以修改");
+        if (task.status !== "draft" && task.status !== "cancelled") {
+          setLoadError("只有草稿或已取消状态的任务可以修改");
           return;
         }
+        setEditingStatus(task.status);
         form.setFieldsValue({
           title: task.title,
           description: task.description,
@@ -166,9 +169,9 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
         setRemovedAttachmentIds([]);
         if (mode === "start") {
           await taskApi.start(taskId);
-          message.success("草稿已保存并启动");
+          message.success(isCancelledEdit ? "修改已保存并重新启动" : "草稿已保存并启动");
         } else {
-          message.success("草稿修改已保存");
+          message.success(isCancelledEdit ? "修改已保存，任务仍为已取消状态" : "草稿修改已保存");
         }
         createdId = taskId;
       } else {
@@ -194,7 +197,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
   if (loadingTask) {
     return (
       <div className="page-card" style={{ textAlign: "center", padding: 60 }}>
-        <Spin size="large" tip="正在加载草稿..." />
+        <Spin size="large" tip="正在加载任务..." />
       </div>
     );
   }
@@ -223,11 +226,15 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
     <div className="page-card">
       <div className="page-head">
         <div>
-          <h2 className="page-title">{isEdit ? "编辑草稿" : "新建定位任务"}</h2>
+          <h2 className="page-title">
+            {isCancelledEdit ? "编辑已取消任务" : isEdit ? "编辑草稿" : "新建定位任务"}
+          </h2>
           <div className="page-subtitle">
-            {isEdit
-              ? "修改标题、描述、代码仓库或附件后保存；保存并启动会按最新内容重新规划执行"
-              : "平台会根据描述、附件与仓库自动规划 log / image / code / validation / summary 执行并聚合证据报告"}
+            {isCancelledEdit
+              ? "任务已取消，可修改标题、描述、代码仓库或附件；点击「保存并重新启动」会保留历史执行与报告并启动新一轮分析"
+              : isEdit
+                ? "修改标题、描述、代码仓库或附件后保存；保存并启动会按最新内容重新规划执行"
+                : "平台会根据描述、附件与仓库自动规划 log / image / code / validation / summary 执行并聚合证据报告"}
           </div>
         </div>
         <Button onClick={() => navigate(taskId ? `/tasks/${encodeURIComponent(taskId)}` : "/tasks")}>
@@ -236,6 +243,15 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
       </div>
 
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 14 }} /> : null}
+      {isCancelledEdit ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14 }}
+          message="该任务已取消"
+          description="仅保存修改不会改变取消状态；点击「保存并重新启动」会保留已产生的历史执行与报告，并启动新一轮分析（从未启动过的任务仍为第 1 轮）。"
+        />
+      ) : null}
 
       <Form<TaskFormValues> form={form} layout="vertical" requiredMark={false} style={{ maxWidth: 900 }}>
         <Form.Item
@@ -406,7 +422,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
             disabled={submitting !== null || uploading}
             onClick={() => void submit("start")}
           >
-            {isEdit ? "保存并启动" : "创建并启动"}
+            {isCancelledEdit ? "保存并重新启动" : isEdit ? "保存并启动" : "创建并启动"}
           </Button>
           <Button
             icon={<SaveOutlined />}
@@ -414,7 +430,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
             disabled={submitting !== null || uploading}
             onClick={() => void submit("draft")}
           >
-            {isEdit ? "保存修改" : "仅保存草稿"}
+            {isCancelledEdit ? "仅保存修改" : isEdit ? "保存修改" : "仅保存草稿"}
           </Button>
         </Space>
       </Form>

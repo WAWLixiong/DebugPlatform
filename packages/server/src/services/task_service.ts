@@ -479,7 +479,9 @@ export class TaskService {
   updateDraft(actor: RequestActor, taskId: string, patch: Record<string, unknown>): TaskDetail {
     const task = this.store.getTask(taskId, true);
     assertCanAccessTask(actor.user, task);
-    if (task.status !== "draft") throw new HttpError(409, "只有草稿状态的任务可以修改");
+    if (task.status !== "draft" && task.status !== "cancelled") {
+      throw new HttpError(409, "只有草稿或已取消状态的任务可以修改");
+    }
     const update: Record<string, unknown> = {};
     const changedFields: string[] = [];
     if (patch.title !== undefined) {
@@ -538,56 +540,106 @@ export class TaskService {
     return this.getDetail(actor, taskId);
   }
 
-  start(actor: RequestActor, taskId: string, options: { agentType?: unknown } = {}): TaskDetail {
+  async start(actor: RequestActor, taskId: string, options: { agentType?: unknown } = {}): Promise<TaskDetail> {
     const task = this.store.getTask(taskId, true);
     assertCanAccessTask(actor.user, task);
-    // Idempotent start: once a task left draft, return the current state unchanged.
-    if (task.status !== "draft") {
-      return this.detailFor(task);
+    const current = task!;
+    const restartingCancelled = current.status === "cancelled";
+    // Idempotent start: active, awaiting-confirmation, completed and failed tasks
+    // keep their current state. Drafts start round 1; cancelled tasks restart as
+    // a fresh round without overwriting historical executions or report revisions.
+    if (current.status !== "draft" && !restartingCancelled) {
+      return this.detailFor(current);
     }
+    const executionsBefore = restartingCancelled ? this.store.listExecutionsByTask(taskId) : [];
+    const reportsBefore = restartingCancelled ? this.store.getReportHistory(taskId) : [];
+    const neverStarted =
+      restartingCancelled &&
+      current.startedAt === null &&
+      executionsBefore.length === 0 &&
+      reportsBefore.length === 0;
+    const freshStart = !restartingCancelled || neverStarted;
+    const maxRoundUsed = Math.max(
+      1,
+      Math.floor(current.currentRound ?? 1),
+      ...executionsBefore.map((exec) => Math.max(1, Math.floor(exec.round ?? 1))),
+      ...reportsBefore.map((report) => Math.max(1, Math.floor(report.round ?? 1))),
+    );
+    const round = freshStart ? 1 : maxRoundUsed + 1;
     const agentTypeRaw = options.agentType;
-    const agentType =
-      typeof agentTypeRaw === "string" && agentTypeRaw.trim()
-        ? agentTypeRaw.trim()
-        : this.config.defaultAgent;
-    const items: TaskItemView[] = task.items ?? this.store.listTaskItems(taskId);
-    const attachments: AttachmentView[] = task.attachments ?? this.store.listTaskAttachments(taskId);
-    const plans = planExecutions({ task, items, attachments, config: this.config, agentType });
+    let agentType = typeof agentTypeRaw === "string" && agentTypeRaw.trim() ? agentTypeRaw.trim() : "";
+    if (!agentType) {
+      if (!freshStart) {
+        const previousRound = Math.max(1, Math.floor(current.currentRound ?? 1));
+        const previousAnalyses = executionsBefore.filter(
+          (exec) =>
+            exec.executionType !== "summary" &&
+            Math.max(1, Math.floor(exec.round ?? 1)) === previousRound,
+        );
+        agentType = previousAnalyses[previousAnalyses.length - 1]?.agentType ?? this.config.defaultAgent;
+      } else {
+        agentType = this.config.defaultAgent;
+      }
+    }
+    const items: TaskItemView[] = current.items ?? this.store.listTaskItems(taskId);
+    const attachments: AttachmentView[] =
+      current.attachments ?? this.store.listTaskAttachments(taskId);
+    const plans = planExecutions({ task: current, items, attachments, config: this.config, agentType });
     if (plans.length === 0) throw new HttpError(400, "无法为该任务生成任何分析执行");
     const now = Date.now();
     this.store.updateTask(taskId, {
       status: "planning",
-      startedAt: now,
+      startedAt: freshStart ? now : (current.startedAt ?? now),
       finishedAt: null,
       error: null,
-      currentRound: 1,
-      supplementCount: 0,
-      rerunCount: 0,
-      firstReportAt: null,
+      currentRound: round,
+      supplementCount: freshStart ? 0 : (current.supplementCount ?? 0),
+      rerunCount: freshStart ? 0 : (current.rerunCount ?? 0) + 1,
+      firstReportAt: freshStart ? null : (current.firstReportAt ?? null),
       confirmedAt: null,
       confirmedBy: null,
       cleanup: defaultTaskCleanup(),
       telemetry: null,
     });
-    this.event(taskId, "task.planning", { agentType, executionCount: plans.length, round: 1 });
+    if (!freshStart) {
+      const previousReport = this.store.getReportByTask(taskId);
+      this.event(taskId, "task.rerun_requested", {
+        round,
+        fromRound: Math.max(1, Math.floor(current.currentRound ?? 1)),
+        agentType,
+        previousReportId: previousReport?.id ?? null,
+        by: actor.user.username,
+        restart: true,
+      });
+      // Cancel leftovers only after currentRound has advanced so settled callbacks
+      // from the old round cannot affect the new round.
+      await this.executions.cancelForTask(taskId, actor, `superseded by restart round ${round}`);
+    } else {
+      this.event(taskId, "task.planning", {
+        agentType,
+        executionCount: plans.length,
+        round,
+        ...(restartingCancelled ? { restart: true } : {}),
+      });
+    }
     const created: ExecutionView[] = [];
     for (const plan of plans) {
       created.push(
         this.store.createExecution({
           id: uuid(),
           taskId,
-          tenantId: task.tenantId,
+          tenantId: current.tenantId,
           machineId: null,
           executionType: plan.executionType,
           agentType: plan.agentType,
           status: "pending",
-          round: 1,
+          round,
           workspace: null,
           terminalAddress: null,
           attempt: 0,
           maxAttempts: this.config.maxAttempts,
           prompt: null,
-          requirements: { ...plan.requirements, round: 1 },
+          requirements: { ...plan.requirements, round },
           outputSchema: plan.outputSchema,
           timeoutSeconds: plan.timeoutSeconds,
           schedulerReason: null,
@@ -596,21 +648,33 @@ export class TaskService {
       );
     }
     this.store.updateTask(taskId, { status: "running" });
-    this.event(taskId, "task.started", {
-      by: actor.user.username,
-      agentType,
-      round: 1,
-      executions: created.map((exec) => ({
-        id: exec.id,
-        executionType: exec.executionType,
-        agentType: exec.agentType,
-        round: exec.round,
-      })),
-    });
+    const executionPayload = created.map((exec) => ({
+      id: exec.id,
+      executionType: exec.executionType,
+      agentType: exec.agentType,
+      round: exec.round,
+    }));
+    if (!freshStart) {
+      this.event(taskId, "task.rerun_started", {
+        round,
+        agentType,
+        executions: executionPayload,
+        restart: true,
+      });
+    } else {
+      this.event(taskId, "task.started", {
+        by: actor.user.username,
+        agentType,
+        round,
+        executions: executionPayload,
+        ...(restartingCancelled ? { restart: true } : {}),
+      });
+    }
     this.auth.audit(actor, "task.start", "task", taskId, {
       agentType,
-      round: 1,
+      round,
       executions: created.map((exec) => ({ id: exec.id, type: exec.executionType })),
+      ...(restartingCancelled ? { restartedFromCancelled: true } : {}),
     });
     this.refreshTelemetry(taskId, { emitEvent: false });
     this.publishTask(taskId);
@@ -620,7 +684,7 @@ export class TaskService {
         ts: Date.now(),
         taskId,
         executionId: exec.id,
-        payload: { executionId: exec.id, status: exec.status },
+        payload: { executionId: exec.id, status: exec.status, round: exec.round },
       });
     }
     this.kick();

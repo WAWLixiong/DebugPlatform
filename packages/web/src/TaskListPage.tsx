@@ -148,7 +148,7 @@ export function TaskListPage({ me }: PageProps) {
           >
             查看
           </Button>
-          {record.status === "draft" &&
+          {(record.status === "draft" || record.status === "cancelled") &&
           (me.user.role === "admin" || record.createdBy === me.user.id) ? (
             <Button
               size="small"

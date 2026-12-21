@@ -190,18 +190,18 @@ describe("TaskService multi-round workflow", () => {
     }
   }
 
-  function startTask(title = "多轮定位") {
+  async function startTask(title = "多轮定位") {
     const { task } = tasks.create(actor, {
       title,
       description: "初始描述",
       items: [{ category: "general", content: { description: "初始条目" } }],
     });
-    tasks.start(actor, task.id);
+    await tasks.start(actor, task.id);
     return task;
   }
 
   it("enters awaiting_confirmation after report generation and completes with cleanup + telemetry", async () => {
-    const task = startTask();
+    const task = await startTask();
     const started = tasks.getDetail(actor, task.id);
     expect(started.task.status).toBe("running");
     expect(started.executions.length).toBeGreaterThan(0);
@@ -268,7 +268,7 @@ describe("TaskService multi-round workflow", () => {
   });
 
   it("records a cleanup failure alert and resolves it on retry", async () => {
-    const task = startTask("清理失败重试");
+    const task = await startTask("清理失败重试");
     settleRound(task.id, 1);
     tasks.fallbackDeterministic(task.id, "test");
     executionsMock.cleanupTaskResources.mockResolvedValueOnce({
@@ -308,7 +308,7 @@ describe("TaskService multi-round workflow", () => {
   });
 
   it("reruns with supplement and new attachment, preserving report history and telemetry", async () => {
-    const task = startTask("补充信息重跑");
+    const task = await startTask("补充信息重跑");
     const oldResult = {
       summary: "旧结论",
       findings: [
@@ -428,7 +428,7 @@ describe("TaskService multi-round workflow", () => {
       items: [{ category: "general", content: { description: "x" } }],
     });
     await expect(tasks.rerun(actor, task.id, { supplement: "x" })).rejects.toMatchObject({ status: 409 });
-    tasks.start(actor, task.id);
+    await tasks.start(actor, task.id);
     await expect(tasks.rerun(actor, task.id, { supplement: "x" })).rejects.toMatchObject({ status: 409 });
 
     store.updateTask(task.id, { status: "failed", finishedAt: Date.now(), error: "boom" });
@@ -445,11 +445,177 @@ describe("TaskService multi-round workflow", () => {
     expect(completed.task.status).toBe("completed");
     await expect(tasks.rerun(actor, task.id, { supplement: "again" })).rejects.toMatchObject({ status: 409 });
 
-    const second = startTask("待确认可取消");
+    const second = await startTask("待确认可取消");
     settleRound(second.id, 1);
     tasks.fallbackDeterministic(second.id, "round1");
     const cancelled = await tasks.cancel(actor, second.id, "user cancelled");
     expect(cancelled.task.status).toBe("cancelled");
     expect(cancelled.task.finishedAt).toBeTypeOf("number");
+  });
+
+  it("allows editing and restarting a cancelled draft as round 1", async () => {
+    const { task } = tasks.create(actor, {
+      title: "取消草稿",
+      description: "before",
+      repositories: [{ url: "https://example.com/a.git" }],
+      items: [{ category: "general", content: { description: "x" } }],
+    });
+    const cancelled = await tasks.cancel(actor, task.id, "cancel draft");
+    expect(cancelled.task.status).toBe("cancelled");
+
+    const edited = tasks.updateDraft(actor, task.id, {
+      title: "取消草稿已编辑",
+      description: "after",
+      repositories: [{ url: "https://example.com/b.git", branch: "main" }],
+    });
+    expect(edited.task.status).toBe("cancelled");
+    expect(edited.task.title).toBe("取消草稿已编辑");
+    expect(edited.task.repositories?.[0]?.url).toBe("https://example.com/b.git");
+
+    const restarted = await tasks.start(actor, task.id, { agentType: "shell" });
+    expect(restarted.task.status).toBe("running");
+    expect(restarted.task.currentRound).toBe(1);
+    expect(restarted.task.rerunCount).toBe(0);
+    expect(restarted.task.supplementCount).toBe(0);
+    expect(restarted.task.error).toBeNull();
+    expect(restarted.task.finishedAt).toBeNull();
+    expect(restarted.executions.length).toBeGreaterThan(0);
+    expect(restarted.executions.every((exec) => exec.round === 1 && exec.agentType === "shell")).toBe(true);
+    const eventTypes = restarted.events.map((event) => event.eventType);
+    expect(eventTypes).toContain("task.planning");
+    expect(eventTypes).toContain("task.started");
+    const startAudit = store.listAudit({ tenantId: "t1", action: "task.start" });
+    expect(startAudit).toHaveLength(1);
+    expect(startAudit[0]!.detail).toMatchObject({ restartedFromCancelled: true, round: 1 });
+
+    // Starting an already restarted task stays idempotent.
+    const again = await tasks.start(actor, task.id);
+    expect(again.task.status).toBe("running");
+    expect(again.executions).toHaveLength(restarted.executions.length);
+  });
+
+  it("restarts a cancelled running task as the next round and keeps cancelled executions", async () => {
+    const task = await startTask("运行中取消后重启");
+    const cancelled = await tasks.cancel(actor, task.id, "stop running");
+    expect(cancelled.task.status).toBe("cancelled");
+    expect(cancelled.executions.every((exec) => exec.status === "cancelled")).toBe(true);
+
+    const restarted = await tasks.start(actor, task.id);
+    expect(restarted.task.status).toBe("running");
+    expect(restarted.task.currentRound).toBe(2);
+    expect(restarted.task.rerunCount).toBe(1);
+    expect(restarted.task.supplementCount).toBe(0);
+    expect(restarted.executions.filter((exec) => exec.round === 1).every((exec) => exec.status === "cancelled")).toBe(true);
+    expect(restarted.executions.filter((exec) => exec.round === 2).length).toBeGreaterThan(0);
+    expect(restarted.telemetry.roundStats.map((stat) => [stat.round, stat.status, stat.rerunTriggered])).toEqual([
+      [1, "superseded", true],
+      [2, "running", false],
+    ]);
+  });
+
+  it("allows editing and restarting a cancelled task as a new round while preserving report history", async () => {
+    const task = await startTask("取消后重启");
+    settleRound(task.id, 1, {
+      summary: "旧结论",
+      findings: [
+        {
+          title: "旧发现",
+          evidence: [{ source: "old.log", location: "L1" }],
+          confidence: 0.9,
+          kind: "fact",
+        },
+      ],
+      unknowns: [],
+      next_steps: [],
+    });
+    const report1 = tasks.fallbackDeterministic(task.id, "round1");
+    expect(report1).not.toBeNull();
+    const round1Executions = store.listExecutionsByTask(task.id);
+    const cancelled = await tasks.cancel(actor, task.id, "stop awaiting");
+    expect(cancelled.task.status).toBe("cancelled");
+
+    const edited = tasks.updateDraft(actor, task.id, {
+      title: "取消后重启（已编辑）",
+      description: "新描述",
+    });
+    expect(edited.task.status).toBe("cancelled");
+    expect(edited.task.title).toBe("取消后重启（已编辑）");
+
+    executionsMock.cancelForTask.mockClear();
+    const restarted = await tasks.start(actor, task.id, { agentType: "shell" });
+    expect(executionsMock.cancelForTask).toHaveBeenCalledWith(
+      task.id,
+      actor,
+      expect.stringContaining("restart round 2"),
+    );
+    expect(restarted.task.status).toBe("running");
+    expect(restarted.task.currentRound).toBe(2);
+    expect(restarted.task.rerunCount).toBe(1);
+    expect(restarted.task.supplementCount).toBe(0);
+    expect(restarted.task.finishedAt).toBeNull();
+    expect(restarted.task.error).toBeNull();
+    expect(restarted.task.firstReportAt).toBe(report1!.createdAt);
+    expect(restarted.task.confirmedAt).toBeNull();
+    expect(restarted.reportHistory.map((item) => item.round)).toEqual([1]);
+    expect(restarted.executions.filter((exec) => exec.round === 1)).toHaveLength(round1Executions.length);
+    expect(restarted.executions.filter((exec) => exec.round === 2).length).toBeGreaterThan(0);
+    expect(
+      restarted.events.some(
+        (event) =>
+          event.eventType === "task.rerun_requested" &&
+          event.payload?.round === 2 &&
+          event.payload?.restart === true,
+      ),
+    ).toBe(true);
+    expect(
+      restarted.events.some(
+        (event) =>
+          event.eventType === "task.rerun_started" &&
+          event.payload?.round === 2 &&
+          event.payload?.restart === true,
+      ),
+    ).toBe(true);
+    expect(restarted.telemetry.currentRound).toBe(2);
+    expect(restarted.telemetry.roundStats).toHaveLength(2);
+    expect(restarted.telemetry.roundStats[0]).toMatchObject({
+      round: 1,
+      status: "superseded",
+      rerunTriggered: true,
+      reportId: report1!.id,
+    });
+    expect(restarted.telemetry.roundStats[1]).toMatchObject({
+      round: 2,
+      status: "running",
+      rerunTriggered: false,
+    });
+    const audit = store.listAudit({ tenantId: "t1", action: "task.start" });
+    expect(
+      audit.some(
+        (log) => log.detail?.restartedFromCancelled === true && log.detail?.round === 2,
+      ),
+    ).toBe(true);
+
+    settleRound(task.id, 2, {
+      summary: "第二轮结论",
+      findings: [
+        {
+          title: "新发现",
+          evidence: [{ source: "new.log", location: "L2" }],
+          confidence: 0.8,
+          kind: "fact",
+        },
+      ],
+      unknowns: [],
+      next_steps: [],
+    });
+    const report2 = tasks.fallbackDeterministic(task.id, "round2");
+    expect(report2?.round).toBe(2);
+    const detail = tasks.getDetail(actor, task.id);
+    expect(detail.task.status).toBe("awaiting_confirmation");
+    expect(detail.reportHistory.map((item) => item.round)).toEqual([1, 2]);
+    expect(detail.reportHistory[0]!.findings.map((finding) => finding.title)).toContain("旧发现");
+    expect(detail.reportHistory[1]!.findings.map((finding) => finding.title)).toContain("新发现");
+    expect(detail.report?.findings.map((finding) => finding.title)).toContain("新发现");
+    expect(detail.report?.findings.map((finding) => finding.title)).not.toContain("旧发现");
   });
 });

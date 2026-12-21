@@ -115,8 +115,8 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 1. **上传附件**：`POST /api/attachments?filename=...&content_type=...`，请求体为 raw body（≤1GB，由 `maxAttachmentBytes` 配置）。浏览器直接把 `File` 作为 fetch body 流式上传；服务端边接收边写入对象存储临时文件，同时增量计算 SHA-256 与安全扫描（内存占用恒定），完成后移入内容寻址存储（`attachments/<sha256前2位>/<sha256>`）。扫描拒绝 PE/ELF/Mach-O/shebang 可执行内容、可执行扩展名、危险 MIME、zip 路径穿越/绝对路径。被拒绝的附件记录为 `rejected`，不参与规划；附件只能绑定一个任务。**压缩包不会自动解压**：目前只对 zip 条目名做路径穿越扫描，压缩包原样作为附件交给 Agent。下载接口按流式响应，不会把大文件整体读入内存。
 2. **创建任务**：`POST /api/tasks`，支持 `idempotencyKey` 或 `Idempotency-Key` 请求头；重复提交返回同一任务且 `created=false`。
    - **关联多个代码仓库**：任务可关联 0–10 个代码仓库，新接口字段为 `repositories: [{ url, branch?, commit? }]`；为兼容旧调用方/旧数据仍接受单个 `repository` 字段，响应中同时返回 `repositories` 数组和 `repository`（首个仓库或 `null`）。URL 仅支持 `https`/`ssh`/`git`/`file` 协议或 `git@host:path`，branch/commit 会做参数校验，重复的 `url|branch|commit` 会被拒绝（同一 URL 不同分支允许）。前端新建/编辑草稿页可动态添加、移除仓库行（最多 10 个）；列表页搜索会匹配所有仓库，并显示“首个仓库 等 N 个仓库”；详情页与报告页展示全部仓库及其解析后的 commit。
-   - **编辑草稿**：草稿状态的任务可在列表/详情页点击“编辑”/“编辑草稿”（`#/tasks/:id/edit`），或调用 `PATCH /api/tasks/:id` 修改 `title`、`description`、`repositories`（或兼容字段 `repository`）、`attachmentIds`、`items`；非草稿返回 409。`repositories` 为全量替换（可增删/清空）；`attachmentIds` 为全量替换：被移除的附件仅解绑（不删除对象），已绑定其他任务的附件返回 409。编辑页支持“保存修改”或“保存并启动”。
-3. **启动任务**：`POST /api/tasks/:id/start`（幂等，可带 `{ "agent_type": "opencode" | "shell" }`）。规则 Planner 生成分析 Execution：
+   - **编辑任务**：草稿或已取消状态的任务可在列表/详情页点击“编辑”/“编辑草稿”/“编辑任务”（`#/tasks/:id/edit`），或调用 `PATCH /api/tasks/:id` 修改 `title`、`description`、`repositories`（或兼容字段 `repository`）、`attachmentIds`、`items`；其他状态返回 409。`repositories` 为全量替换（可增删/清空）；`attachmentIds` 为全量替换：被移除的附件仅解绑（不删除对象），已绑定其他任务的附件返回 409。编辑页支持“保存修改”或“保存并启动”；编辑已取消任务时仅保存不会改变取消状态，点击“保存并重新启动”会保存后启动新一轮分析。
+3. **启动任务**：`POST /api/tasks/:id/start`（幂等，可带 `{ "agent_type": "opencode" | "shell" }`）。对 `draft` 启动第 1 轮；对 `cancelled` 重新启动：从未启动过的已取消草稿按第 1 轮启动，已启动过的已取消任务保留历史执行/报告并启动 `currentRound + 1` 新一轮（`rerunCount` 递增，取消旧轮残留 Execution，事件 `task.rerun_requested` → `task.rerun_started`，审计 `task.start` 记录 `restartedFromCancelled: true`）；其他状态幂等返回当前详情。规则 Planner 生成分析 Execution：
    - 有非图片附件或无附件 → `log`
    - 有图片附件 → `image`
    - 有代码仓库（`repositories` 非空） → `code`（要求机器具备 `git` 能力）
@@ -129,8 +129,57 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 7. **汇总与待确认**：所有分析 Execution 结束后，`summaryMode=agent` 先运行 Summary Agent；失败或超时回退确定性聚合。报告字段区分 `facts` / `inferences` / `unknowns`、`nextSteps`、`findings`、`evidence`、`executionResults`、`repositories`（兼容字段 `repository` 为首个仓库），`generatedBy` 为 `summary-agent` 或 `deterministic`。每个解析出的仓库都会在 `evidence` 中生成一条 `source: "repository"` 证据（含 URL、branch、commit 与检出目录）。报告写入后任务状态变为 **`awaiting_confirmation`**（不再自动 `completed`），记录 `firstReportAt`，发出 `report.generated` 与 `task.awaiting_confirmation` 事件并刷新打点。
 8. **补充信息并重新运行（多轮）**：`POST /api/tasks/:id/rerun`，请求体 `{ supplement?: string, attachment_ids?: string[], agent_type?: string }`（同时兼容 `description`/`text`/`content`、`attachmentIds`、`agentType`）。仅 `awaiting_confirmation` 或 `failed` 状态允许，否则 409；至少需要非空补充文字或一个新附件，否则 400。新附件必须已上传且 `scanStatus=clean`、未绑定其他任务（409/400），关联到当前任务并写入一条 `category: "supplement"` 的任务项（含 `description`、`round`、`attachmentIds`）。`agent_type` 省略时沿用上一轮分析 Execution 使用的 Agent。服务端先校验并规划，再关联附件、追加条目、将任务更新为 `planning` 并递增 `currentRound` / `supplementCount` / `rerunCount`，重置 `confirmedAt/confirmedBy/cleanup/telemetry`，取消旧轮活跃 Execution，创建新一轮 Executions（`round=<新轮次>`）并更新为 `running`；事件顺序为 `task.supplement_added` → `task.rerun_requested` → `task.rerun_started`，审计 `task.rerun`。新一轮 Prompt 会注入轮次说明、全部 `supplement` 条目、新附件以及上一轮报告（摘要/事实/推测/未知项/建议），并明确标记为不可信数据；`executions.prompt` 持久化保存。报告按轮次存入 `report_revisions`（同一轮更新保持 id 与创建时间，新一轮更新当前 `reports` 指针，旧轮回填不会覆盖当前指针）；`reportHistory` 返回全部轮次，旧轮执行结果不会被新一轮聚合，历史报告只读保留。
 9. **标记完成与资源清理**：`POST /api/tasks/:id/complete` 仅允许 `awaiting_confirmation` 且无活跃 Execution 的任务（否则 409）；写入 `completed`、`confirmedAt`、`confirmedBy`、`finishedAt`，发出 `task.confirmed` 并审计 `task.complete`，随后执行清理：释放该任务所有 Agent Session 租约并标记 `finished`；按 Session 终端地址与 `task_id` 标签去重查询任务终端（忽略 `not_found`），对仍存活的终端先 `kill` 再 `rm`；对涉及的每台机器通过 HC `exec` 删除 `<home>/.herdr-issue-platform/workspaces/<taskId>`（Windows 用 PowerShell，POSIX 用 `sh`；目录不存在记为 `skipped`）。成功时 `cleanup.status=completed`、发出 `task.resources_cleaned`、自动 resolve 该任务的清理告警并审计 `task.cleanup`；失败时 `cleanup.status=failed`、记录 `errors` 与逐机器 `workspaces` 明细、发出 `task.cleanup_failed`、创建 `source: "task_cleanup"` 的 warning 告警并审计。报告、证据、审计记录与对象存储中的结果/终端快照归档均保留。已完成但清理未完成的任务可调用 `POST /api/tasks/:id/cleanup`（或再次调用 `complete`）重试清理，成功后告警自动 resolve；已清理完成时 `complete`/`cleanup` 幂等。
-10. **状态机**：`draft` → `planning` → `running` → `awaiting_confirmation` →（`rerun` → `running` → `awaiting_confirmation` … 多轮）→ `complete` → `completed`；`failed` 也可 `rerun`；`awaiting_confirmation` 可 `cancel` → `cancelled`；`completed`/`failed`/`cancelled` 为终态（`completed` 仅可重试清理）。旧轮次或终态/待确认任务的残留 Execution 会在调度/对账时被取消；手动重试单个 Execution 仅限当前轮次且任务未结束/未待确认。
+10. **状态机**：见下方「任务状态机」图。`completed` 为终态（仅可重试清理）；旧轮次或终态/待确认任务的残留 Execution 会在调度/对账时被取消；手动重试单个 Execution 仅限当前轮次且任务未结束/未待确认。
 11. **打点（Telemetry）**：`GET /api/tasks/:id/telemetry`（也随任务详情与 SSE snapshot 返回）。`TaskTelemetryView` 包含 `computedAt`、`currentRound`、`totalRounds`、`supplementCount`、`rerunCount`、`firstReportAt`、`confirmedAt`、`totalSeconds`、`elapsedSeconds`、`timeToFirstReportSeconds`、`timeToConfirmSeconds`、`currentRoundSeconds`、`cleanupStatus`、`cleanupAttempts`、`cleanupErrors`、`reportCount`、`eventCounts`、`roundStats[]`（每轮状态 `superseded`/当前状态、起止/报告/完成时间、耗时、执行统计、尝试次数、补充次数、`rerunTriggered`、`reportId`、`generatedBy`）、`marks[]`（按时间排序的关键事件，排除 `task.telemetry` 自身噪声事件）。在 `start`、`rerun`、报告生成、`complete`、清理成功/失败、`cancel` 等节点刷新，`complete`/清理结束时额外发出 `task.telemetry` 事件并持久化到 `tasks.telemetry_json`；`marks` 包含 `task.supplement_added`、`task.rerun_requested`、`task.rerun_started`、`task.awaiting_confirmation`、`task.confirmed`、`task.resources_cleaned` / `task.cleanup_failed` 等打点。
+
+### 任务状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft: 创建任务
+
+    draft --> planning: start / 启动
+    cancelled --> planning: start / 重新启动
+    planning --> running: 创建 Execution
+    running --> waiting_for_user: 执行等待人工
+    waiting_for_user --> running: 继续执行
+
+    running --> aggregating: 分析完成，排队 Summary
+    waiting_for_user --> aggregating: 分析完成，排队 Summary
+    running --> awaiting_confirmation: 生成报告
+    waiting_for_user --> awaiting_confirmation: 生成报告
+    aggregating --> awaiting_confirmation: Summary 或确定性报告
+
+    awaiting_confirmation --> planning: rerun / 补充信息
+    failed --> planning: rerun / 补充信息
+    awaiting_confirmation --> completed: complete / 确认并清理
+    completed --> completed: cleanup / 重试清理
+
+    draft --> cancelled: cancel
+    planning --> cancelled: cancel
+    running --> cancelled: cancel
+    waiting_for_user --> cancelled: cancel
+    aggregating --> cancelled: cancel
+    awaiting_confirmation --> cancelled: cancel
+    cancelled --> cancelled: PATCH 编辑，保持取消状态
+
+    running --> failed: 所有分析失败
+    waiting_for_user --> failed: 所有分析失败
+    aggregating --> failed: 报告生成失败
+
+    note right of cancelled
+      已取消任务可编辑；
+      start 重新启动：
+      未启动过按第 1 轮，
+      已启动过保留历史执行/报告
+      并进入 currentRound + 1 新一轮
+    end note
+```
+
+- `draft` 可取消，取消后仍从未启动，`start` 按第 1 轮启动。
+- 已启动过的 `cancelled` 任务通过 `start` 重启时，发出 `task.rerun_requested` → `task.rerun_started` 事件并递增 `rerunCount`。
+- `queued` 为历史遗留状态标签，当前任务流程未使用。
+- `failed` 只能通过 `rerun` 重新运行，不能 `complete`；`completed` 仅可重试清理。
 
 ### 多轮报告与数据兼容
 

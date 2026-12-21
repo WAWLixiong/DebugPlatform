@@ -181,7 +181,7 @@ export function App() {
                 ? path === "/tasks/new"
                   ? "新建定位任务"
                   : cleanPath.startsWith("/tasks/") && cleanPath.endsWith("/edit")
-                    ? "编辑草稿"
+                    ? "编辑任务"
                     : path.startsWith("/tasks/")
                       ? "任务详情"
                       : "任务列表"

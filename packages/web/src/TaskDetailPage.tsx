@@ -935,7 +935,11 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
   };
 
   const startTask = () =>
-    runAction("start", () => taskApi.start(taskId, agentType), "任务已启动");
+    runAction(
+      "start",
+      () => taskApi.start(taskId, agentType),
+      detail?.task.status === "cancelled" ? "任务已重新启动" : "任务已启动",
+    );
 
   const cancelTask = () => {
     modal.confirm({
@@ -1154,6 +1158,8 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
   const telemetry = detail.telemetry ?? fallbackTelemetry(task);
   const taskCleanup: TaskCleanupView = task.cleanup;
   const isDraft = task.status === "draft";
+  const isCancelled = task.status === "cancelled";
+  const isEditable = isDraft || isCancelled;
   const isActive =
     !TERMINAL_TASK_STATUSES.includes(task.status) && task.status !== "awaiting_confirmation";
   const isOwnerOrAdmin = me.user.role === "admin" || task.createdBy === me.user.id;
@@ -1351,13 +1357,13 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
             <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load(true)}>
               刷新
             </Button>
-            {isDraft && isOwnerOrAdmin ? (
+            {isEditable && isOwnerOrAdmin ? (
               <>
                 <Button
                   icon={<EditOutlined />}
                   onClick={() => navigate(`/tasks/${encodeURIComponent(task.id)}/edit`)}
                 >
-                  编辑草稿
+                  {isCancelled ? "编辑任务" : "编辑草稿"}
                 </Button>
                 <Select
                   size="middle"
@@ -1372,7 +1378,7 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
                   loading={busy === "start"}
                   onClick={() => void startTask()}
                 >
-                  启动任务
+                  {isCancelled ? "重新启动" : "启动任务"}
                 </Button>
               </>
             ) : null}
@@ -1408,6 +1414,15 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
           </Space>
         </div>
         {task.error ? <Alert type="error" showIcon message={task.error} style={{ marginBottom: 10 }} /> : null}
+        {isCancelled ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message="任务已取消"
+            description="执行已停止，已产生的历史执行与报告会保留。可点击「编辑任务」修改内容，或直接点击「重新启动」；重新启动会保留历史轮次并启动新一轮分析（从未启动过的任务仍为第 1 轮）。"
+          />
+        ) : null}
         {task.status === "awaiting_confirmation" ? (
           <Alert
             type="warning"

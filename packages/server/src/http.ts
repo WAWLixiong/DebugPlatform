@@ -368,7 +368,7 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
       handler: async ({ req, res, params, actor }) => {
         const body = await readJsonBody(req);
         const agentType = body.agent_type ?? body.agentType;
-        sendJson(res, 200, tasks.start(actor!, params[0]!, { agentType }));
+        sendJson(res, 200, await tasks.start(actor!, params[0]!, { agentType }));
       },
     },
     {
