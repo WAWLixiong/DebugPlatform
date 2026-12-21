@@ -92,6 +92,12 @@ writeFileSync(
       summaryMode: "deterministic",
       allowRegistration: true,
       seedAdmin: { username: "admin", password: "admin123", displayName: "平台管理员" },
+      repositoryOptions: [
+        { url: "https://example.com/demo-a.git", branches: ["main", "release"] },
+      ],
+      defaultUsers: [
+        { username: "seeduser", password: "seedPass123", displayName: "默认用户", role: "member" },
+      ],
       schedulerIntervalMs: 1000,
       machineRefreshIntervalMs: 5000,
       alertCheckIntervalMs: 5000,
@@ -883,11 +889,25 @@ async function main() {
   let memberCookie = cookie;
   log("registration ok: weak 400, duplicate 409, member 201 + auto-login, login works, /api/users 403");
 
+  const seededLogin = await api("POST", "/api/auth/login", {
+    json: { username: "seeduser", password: "seedPass123" },
+  });
+  if (seededLogin.user?.role !== "member" || seededLogin.user?.displayName !== "默认用户") {
+    fail(`defaultUsers account login mismatch: ${JSON.stringify(seededLogin)}`);
+  }
+  log("defaultUsers seeding ok: configured account created and can log in");
+
   const login = await api("POST", "/api/auth/login", { json: { username: "admin", password: "admin123" } });
   if (!login.token) fail("login did not return token");
   const adminCookie = cookie;
   const me = await api("GET", "/api/auth/me");
   if (me.user.username !== "admin" || me.user.role !== "admin") fail("unexpected /api/auth/me");
+  const repoOption = (me.config.repositoryOptions ?? []).find(
+    (item) => item.url === "https://example.com/demo-a.git",
+  );
+  if (!repoOption || repoOption.branches?.join(",") !== "main,release") {
+    fail(`repositoryOptions not exposed in /api/auth/me: ${JSON.stringify(me.config.repositoryOptions)}`);
+  }
   log(`logged in as ${me.user.username} (${me.user.role}), summaryMode=${me.config.summaryMode}`);
 
   // Admin password reset: permissions, validation, session revocation, audit redaction.

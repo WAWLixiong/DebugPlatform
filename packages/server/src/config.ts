@@ -7,6 +7,18 @@ export interface AgentConfig {
   args: string[];
 }
 
+export interface RepositoryOptionConfig {
+  url: string;
+  branches: string[];
+}
+
+export interface DefaultUserConfig {
+  username: string;
+  password: string;
+  displayName?: string;
+  role?: "admin" | "member";
+}
+
 export interface PlatformConfig {
   host: string;
   port: number;
@@ -30,6 +42,8 @@ export interface PlatformConfig {
   summaryTimeoutSec: number;
   allowRegistration: boolean;
   seedAdmin: { username: string; password: string; displayName: string };
+  repositoryOptions: RepositoryOptionConfig[];
+  defaultUsers: DefaultUserConfig[];
   retentionDays: number;
   backupIntervalHours: number;
   schedulerIntervalMs: number;
@@ -65,6 +79,8 @@ export const DEFAULT_CONFIG: PlatformConfig = {
   summaryTimeoutSec: 180,
   allowRegistration: true,
   seedAdmin: { username: "admin", password: "admin123", displayName: "平台管理员" },
+  repositoryOptions: [],
+  defaultUsers: [],
   retentionDays: 30,
   backupIntervalHours: 24,
   schedulerIntervalMs: 2000,
@@ -78,6 +94,45 @@ export interface LoadedConfig {
   file: string;
   created: boolean;
   projectRoot: string;
+}
+
+function normalizeRepositoryOptions(value: unknown): RepositoryOptionConfig[] {
+  if (!Array.isArray(value)) return [];
+  const out: RepositoryOptionConfig[] = [];
+  const seenUrls = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const url = typeof record.url === "string" ? record.url.trim() : "";
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    const branches: string[] = [];
+    if (Array.isArray(record.branches)) {
+      for (const rawBranch of record.branches) {
+        if (typeof rawBranch !== "string") continue;
+        const branch = rawBranch.trim();
+        if (branch && !branches.includes(branch)) branches.push(branch);
+      }
+    }
+    out.push({ url, branches });
+  }
+  return out;
+}
+
+function normalizeDefaultUsers(value: unknown): DefaultUserConfig[] {
+  if (!Array.isArray(value)) return [];
+  const out: DefaultUserConfig[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const username = typeof record.username === "string" ? record.username.trim() : "";
+    const password = typeof record.password === "string" ? record.password : "";
+    if (!username || !password) continue;
+    const displayName = typeof record.displayName === "string" ? record.displayName.trim() : undefined;
+    const role = record.role === "admin" ? "admin" : "member";
+    out.push({ username, password, ...(displayName ? { displayName } : {}), role });
+  }
+  return out;
 }
 
 function mergeDeep<T extends Record<string, unknown>>(base: T, override: Record<string, unknown>): T {
@@ -118,6 +173,12 @@ export function loadConfig(projectRoot: string): LoadedConfig {
     DEFAULT_CONFIG as unknown as Record<string, unknown>,
     raw,
   ) as unknown as PlatformConfig;
+  config.repositoryOptions = normalizeRepositoryOptions(
+    (config as unknown as Record<string, unknown>).repositoryOptions,
+  );
+  config.defaultUsers = normalizeDefaultUsers(
+    (config as unknown as Record<string, unknown>).defaultUsers,
+  );
 
   // Environment overrides used by tests and smoke scripts.
   if (process.env.PLATFORM_PORT) config.port = Number(process.env.PLATFORM_PORT);

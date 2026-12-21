@@ -298,3 +298,62 @@ describe("AuthService self-service password change", () => {
     expect(auth.login("admin", "adminNewPass1", "127.0.0.1").user.role).toBe("admin");
   });
 });
+
+describe("AuthService default users seeding", () => {
+  it("creates configured default users with roles and skips invalid entries", () => {
+    const cfg: PlatformConfig = {
+      ...makeConfig(true),
+      defaultUsers: [
+        { username: "seed_member", password: "seedPass123", displayName: "默认成员", role: "member" },
+        { username: "seed_admin", password: "seedAdmin123", role: "admin" },
+        { username: "bad", password: "short", role: "member" },
+      ],
+    };
+    const service = new AuthService(store, cfg);
+    service.seed();
+
+    const member = store.findUserByUsername("seed_member")!;
+    expect(member.role).toBe("member");
+    expect(member.displayName).toBe("默认成员");
+    expect(member.passwordHash).not.toBe("seedPass123");
+    expect(service.login("seed_member", "seedPass123", "127.0.0.1").user.role).toBe("member");
+
+    const admin = store.findUserByUsername("seed_admin")!;
+    expect(admin.role).toBe("admin");
+    expect(admin.displayName).toBe("seed_admin");
+    expect(store.findUserByUsername("bad")).toBeNull();
+  });
+
+  it("never overwrites existing users, seedAdmin or passwords changed by users", () => {
+    const cfg: PlatformConfig = {
+      ...makeConfig(true),
+      defaultUsers: [
+        { username: "alice", password: "initialPass1", displayName: "Alice", role: "member" },
+        { username: "admin", password: "otherAdminPass1", role: "member" },
+      ],
+    };
+    new AuthService(store, cfg).seed();
+
+    const first = auth.login("alice", "initialPass1", "127.0.0.1");
+    const actor = { user: first.user, ip: "127.0.0.1" };
+    auth.changeOwnPassword(actor, { currentPassword: "initialPass1", newPassword: "changedPass2" }, first.token);
+
+    // Simulate a restart with changed seed config: existing accounts must stay as-is.
+    const restartCfg: PlatformConfig = {
+      ...makeConfig(true),
+      defaultUsers: [
+        { username: "alice", password: "anotherSeedPass3", displayName: "New Alice", role: "admin" },
+        { username: "admin", password: "otherAdminPass2", role: "member" },
+      ],
+    };
+    new AuthService(store, restartCfg).seed();
+
+    expectHttpError(() => auth.login("alice", "initialPass1", "127.0.0.1"), 401);
+    expectHttpError(() => auth.login("alice", "anotherSeedPass3", "127.0.0.1"), 401);
+    const relogin = auth.login("alice", "changedPass2", "127.0.0.1");
+    expect(relogin.user.displayName).toBe("Alice");
+    expect(relogin.user.role).toBe("member");
+    const admin = auth.login("admin", "admin123", "127.0.0.1");
+    expect(admin.user.role).toBe("admin");
+  });
+});

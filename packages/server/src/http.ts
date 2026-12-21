@@ -154,6 +154,10 @@ function publicConfig(config: PlatformConfig, version: string): Record<string, u
     allowRegistration: config.allowRegistration,
     defaultAgent: config.defaultAgent,
     agents,
+    repositoryOptions: (config.repositoryOptions ?? []).map((item) => ({
+      url: item.url,
+      branches: [...item.branches],
+    })),
     maxAttachmentBytes: config.maxAttachmentBytes,
     maxTaskExecutionCount: config.maxTaskExecutionCount,
     summaryMode: config.summaryMode,

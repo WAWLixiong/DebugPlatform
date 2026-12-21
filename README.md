@@ -42,7 +42,7 @@ npm run dev
 | 命令 | 作用 |
 | --- | --- |
 | `npm run typecheck` | 服务端 + 前端 TypeScript 类型检查 |
-| `npm test` | Vitest 单元测试（12 个文件、86 个用例） |
+| `npm test` | Vitest 单元测试（12 个文件、91 个用例） |
 | `npm run verify:hc` | 检查 HC 连接、hello、方法、机器、模板；写出 `hc-schema.json` |
 | `npm run install-templates` | 部署 15 个角色/Agent 模板到本机与已连接远端机器 |
 | `npm run smoke` | 真实端到端冒烟（独立 `.smoke/` 数据、端口 8791、真实 HC / WSL shell / 本机 opencode） |
@@ -103,6 +103,8 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 | `summaryTimeoutSec` | `180` | Summary Agent 超时 |
 | `allowRegistration` | `true` | 是否允许自助注册；设为 `false` 时仅管理员可在「用户」页面创建账号 |
 | `seedAdmin` | `admin` / `admin123` | 种子管理员 |
+| `repositoryOptions` | `[]` | 新建/编辑任务页可选的代码仓库及分支，格式为 `[{ "url": "https://.../repo.git", "branches": ["main", "release"] }]`；用户既可从下拉选项选择，也可自行填写任意仓库地址和分支；重复 URL 自动去重，分支可留空 |
+| `defaultUsers` | `[]` | 启动时默认创建的账号列表，格式为 `[{ "username": "alice", "password": "ChangeMe123", "displayName": "Alice", "role": "member" }]`；`role` 为 `member`（默认）或 `admin`，用户名/密码遵循注册校验规则（用户名 3–32 位，密码 8–128 位）。**仅在用户名不存在时创建**：已有账号（尤其是用户已修改过密码的账号）不会被覆盖或重置密码、角色和显示名 |
 | `retentionDays` | `30` | 数据保留天数（小时级节流清理） |
 | `backupIntervalHours` | `24` | 自动备份间隔；启动后首次无备份时立即创建，保留最近 10 个 |
 | `schedulerIntervalMs` / `machineRefreshIntervalMs` / `alertCheckIntervalMs` | `2000` / `30000` / `15000` | 调度、机器探测、告警检查周期 |
@@ -114,7 +116,7 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 
 1. **上传附件**：`POST /api/attachments?filename=...&content_type=...`，请求体为 raw body（≤1GB，由 `maxAttachmentBytes` 配置）。浏览器直接把 `File` 作为 fetch body 流式上传；服务端边接收边写入对象存储临时文件，同时增量计算 SHA-256 与安全扫描（内存占用恒定），完成后移入内容寻址存储（`attachments/<sha256前2位>/<sha256>`）。扫描拒绝 PE/ELF/Mach-O/shebang 可执行内容、可执行扩展名、危险 MIME、zip 路径穿越/绝对路径。被拒绝的附件记录为 `rejected`，不参与规划；附件只能绑定一个任务。**压缩包不会自动解压**：目前只对 zip 条目名做路径穿越扫描，压缩包原样作为附件交给 Agent。下载接口按流式响应，不会把大文件整体读入内存。
 2. **创建任务**：`POST /api/tasks`，支持 `idempotencyKey` 或 `Idempotency-Key` 请求头；重复提交返回同一任务且 `created=false`。
-   - **关联多个代码仓库**：任务可关联 0–10 个代码仓库，新接口字段为 `repositories: [{ url, branch?, commit? }]`；为兼容旧调用方/旧数据仍接受单个 `repository` 字段，响应中同时返回 `repositories` 数组和 `repository`（首个仓库或 `null`）。URL 仅支持 `https`/`ssh`/`git`/`file` 协议或 `git@host:path`，branch/commit 会做参数校验，重复的 `url|branch|commit` 会被拒绝（同一 URL 不同分支允许）。前端新建/编辑草稿页可动态添加、移除仓库行（最多 10 个）；列表页搜索会匹配所有仓库，并显示“首个仓库 等 N 个仓库”；详情页与报告页展示全部仓库及其解析后的 commit。
+   - **关联多个代码仓库**：任务可关联 0–10 个代码仓库，新接口字段为 `repositories: [{ url, branch?, commit? }]`；为兼容旧调用方/旧数据仍接受单个 `repository` 字段，响应中同时返回 `repositories` 数组和 `repository`（首个仓库或 `null`）。URL 仅支持 `https`/`ssh`/`git`/`file` 协议或 `git@host:path`，branch/commit 会做参数校验，重复的 `url|branch|commit` 会被拒绝（同一 URL 不同分支允许）。前端新建/编辑草稿页可动态添加、移除仓库行（最多 10 个）；仓库 URL 与分支通过 `platform.config.json` 的 `repositoryOptions` 提供下拉候选项，同时保留自由输入（选择已配置仓库后分支下拉联动该仓库的 `branches`）；列表页搜索会匹配所有仓库，并显示“首个仓库 等 N 个仓库”；详情页与报告页展示全部仓库及其解析后的 commit。
    - **编辑任务**：草稿或已取消状态的任务可在列表/详情页点击“编辑”/“编辑草稿”/“编辑任务”（`#/tasks/:id/edit`），或调用 `PATCH /api/tasks/:id` 修改 `title`、`description`、`repositories`（或兼容字段 `repository`）、`attachmentIds`、`items`；其他状态返回 409。`repositories` 为全量替换（可增删/清空）；`attachmentIds` 为全量替换：被移除的附件仅解绑（不删除对象），已绑定其他任务的附件返回 409。编辑页支持“保存修改”或“保存并启动”；编辑已取消任务时仅保存不会改变取消状态，点击“保存并重新启动”会保存后启动新一轮分析。
 3. **启动任务**：`POST /api/tasks/:id/start`（幂等，可带 `{ "agent_type": "opencode" | "shell" }`）。对 `draft` 启动第 1 轮；对 `cancelled` 重新启动：从未启动过的已取消草稿按第 1 轮启动，已启动过的已取消任务保留历史执行/报告并启动 `currentRound + 1` 新一轮（`rerunCount` 递增，取消旧轮残留 Execution，事件 `task.rerun_requested` → `task.rerun_started`，审计 `task.start` 记录 `restartedFromCancelled: true`）；其他状态幂等返回当前详情。规则 Planner 生成分析 Execution：
    - 有非图片附件或无附件 → `log`
@@ -216,6 +218,7 @@ stateDiagram-v2
 - 注册成功创建 `default` 租户下的 `member` 角色账号，写入 `auth.register` 审计，并自动登录签发 `HttpOnly` 会话 Cookie（同时记录 `auth.login`）；成员无法访问 `/api/users` 等管理员接口（403），且只能看到自己创建的任务。
 - 所有已登录用户（包括普通成员）都可点击顶栏“修改密码”修改自己的密码（`POST /api/auth/change-password`，提交 `{ currentPassword, newPassword }`）：需校验当前密码，新密码符合 8–128 位且不能与当前密码相同；修改后保留当前会话、失效其他会话，审计 `auth.change_password` 仅记录 `passwordChanged: true` 与 `revokedSessions`，不记录明文密码。
 - 管理员可在「用户管理」页面点击“修改密码”（或调用 `PATCH /api/users/:id` 传入 `{ password }`，需符合 8–128 位规则）重置任意同租户用户密码：新密码使用 scrypt 重新加盐哈希存储；目标用户现有会话立即失效（管理员修改自己密码时保留当前会话）；审计 `user.update` 仅记录 `passwordChanged: true` 与 `revokedSessions` 数量，不记录明文密码。
+- 可在 `platform.config.json` 的 `defaultUsers` 中批量配置默认账号（`username` / `password` / `displayName` 可选 / `role` 可选，默认 `member`）。服务启动时对不存在的用户名按配置创建账号并哈希存储密码；已存在的账号（包括用户已自助修改过密码、被管理员重置过密码或已修改显示名/角色的账号）不会被覆盖或重置，始终以数据库中现有账号为准。无效条目（用户名格式错误、密码不足 8 位、显示名超长等）会记录告警并跳过，不影响其他账号创建；日志与审计不输出明文密码。
 
 ### Agent 状态
 
@@ -253,7 +256,7 @@ stateDiagram-v2
 - `POST /api/tasks/:id/complete` → 同上结构（`task.status=completed`、`task.confirmedAt/confirmedBy`、`task.cleanup` 为本次清理结果；清理失败时仍返回 200 且 `cleanup.status=failed`，可重试）
 - `GET /api/tasks/:id/report?round=N` → `{ report }`；`GET /api/tasks/:id/reports` → `{ reports, reportHistory }`；`GET /api/tasks/:id/telemetry` → `{ telemetry }`
 - `POST /api/attachments` → `{ attachment, id }`
-- `GET /api/auth/me` → `{ user, config }`；`GET /api/auth/config` → `{ allowRegistration, version }`；`POST /api/auth/register` → `{ user, token, expiresAt }`
+- `GET /api/auth/me` → `{ user, config }`（`config` 含 `repositoryOptions` 供任务页下拉选择仓库/分支）；`GET /api/auth/config` → `{ allowRegistration, version }`；`POST /api/auth/register` → `{ user, token, expiresAt }`
 
 多轮/完成接口的常见错误码：`rerun` 非 `awaiting_confirmation`/`failed` 或附件被其他任务占用 → 409，无补充内容/附件未通过扫描 → 400；`complete` 非 `awaiting_confirmation` 或仍有活跃 Execution → 409；`cleanup` 非 `completed` → 409。`rerun`/`complete`/`cleanup` 均校验任务访问权限并写入审计（`task.rerun`、`task.complete`、`task.cleanup`）。
 

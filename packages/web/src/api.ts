@@ -18,11 +18,17 @@ export class ApiError extends Error {
   }
 }
 
+export interface RepositoryOption {
+  url: string;
+  branches: string[];
+}
+
 export interface PublicConfig {
   version: string;
   allowRegistration: boolean;
   defaultAgent: string;
   agents: Record<string, { displayName: string }>;
+  repositoryOptions: RepositoryOption[];
   maxAttachmentBytes: number;
   maxTaskExecutionCount: number;
   summaryMode: "agent" | "deterministic";

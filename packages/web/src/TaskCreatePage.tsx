@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Form, Input, Space, Spin, Upload, App as AntApp } from "antd";
+import { Alert, AutoComplete, Button, Form, Input, Space, Spin, Upload, App as AntApp } from "antd";
 import { DeleteOutlined, InboxOutlined, PlusOutlined, RocketOutlined, SaveOutlined } from "@ant-design/icons";
 import type { UploadFile } from "antd";
 import { getTaskRepositories, type AttachmentView } from "@platform/shared";
@@ -42,6 +42,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
   const [repoRows, setRepoRows] = useState<RepoRow[]>([{ ...EMPTY_REPO_ROW }]);
 
   const maxBytes = me.config.maxAttachmentBytes;
+  const repositoryOptions = me.config.repositoryOptions ?? [];
   const isCancelledEdit = isEdit && editingStatus === "cancelled";
 
   useEffect(() => {
@@ -279,48 +280,52 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
 
         <Form.Item label={`代码仓库（可选，可添加多个，当前 ${repoRows.filter((row) => row.url.trim()).length} 个）`}>
           <Space direction="vertical" style={{ width: "100%" }} size={8}>
-            {repoRows.map((row, index) => (
-              <Space.Compact key={index} style={{ width: "100%" }}>
-                <Input
-                  value={row.url}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, url: value } : item)));
-                  }}
-                  placeholder={`仓库 #${index + 1} Git 地址，例如 https://git.example.com/team/repo.git`}
-                  style={{ width: "55%" }}
-                />
-                <Input
-                  value={row.branch}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, branch: value } : item)));
-                  }}
-                  placeholder="分支（可选）"
-                  style={{ width: "20%" }}
-                />
-                <Input
-                  value={row.commit}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, commit: value } : item)));
-                  }}
-                  placeholder="Commit（可选）"
-                  style={{ width: "20%" }}
-                />
-                <Button
-                  icon={<DeleteOutlined />}
-                  title="移除该仓库"
-                  onClick={() => {
-                    setRepoRows((prev) =>
-                      prev.length <= 1
-                        ? [{ ...EMPTY_REPO_ROW }]
-                        : prev.filter((_, i) => i !== index),
-                    );
-                  }}
-                />
-              </Space.Compact>
-            ))}
+            {repoRows.map((row, index) => {
+              const matchedOption = repositoryOptions.find((option) => option.url === row.url.trim());
+              const branchOptions = (matchedOption?.branches ?? []).map((branch) => ({ value: branch }));
+              return (
+                <Space.Compact key={index} style={{ width: "100%" }}>
+                  <AutoComplete
+                    value={row.url}
+                    options={repositoryOptions.map((option) => ({ value: option.url }))}
+                    onChange={(value) => {
+                      setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, url: value } : item)));
+                    }}
+                    placeholder={`仓库 #${index + 1} Git 地址（可选择或输入）`}
+                    style={{ width: "55%" }}
+                  />
+                  <AutoComplete
+                    value={row.branch}
+                    options={branchOptions}
+                    onChange={(value) => {
+                      setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, branch: value } : item)));
+                    }}
+                    placeholder={matchedOption ? "分支（可选，可选择或输入）" : "分支（可选）"}
+                    style={{ width: "20%" }}
+                  />
+                  <Input
+                    value={row.commit}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setRepoRows((prev) => prev.map((item, i) => (i === index ? { ...item, commit: value } : item)));
+                    }}
+                    placeholder="Commit（可选）"
+                    style={{ width: "20%" }}
+                  />
+                  <Button
+                    icon={<DeleteOutlined />}
+                    title="移除该仓库"
+                    onClick={() => {
+                      setRepoRows((prev) =>
+                        prev.length <= 1
+                          ? [{ ...EMPTY_REPO_ROW }]
+                          : prev.filter((_, i) => i !== index),
+                      );
+                    }}
+                  />
+                </Space.Compact>
+              );
+            })}
             <Button
               type="dashed"
               icon={<PlusOutlined />}
@@ -331,7 +336,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
             </Button>
           </Space>
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            提供仓库后会额外规划代码分析与验证执行；每个 Execution 会逐个克隆全部仓库到独立目录，需要目标机器具备 git 能力（最多 10 个仓库）。
+            仓库地址和分支可从平台配置的选项中选择，也可自行填写；提供仓库后会额外规划代码分析与验证执行；每个 Execution 会逐个克隆全部仓库到独立目录，需要目标机器具备 git 能力（最多 10 个仓库）。
           </div>
         </Form.Item>
 

@@ -29,6 +29,30 @@
     "password": "admin123",
     "displayName": "平台管理员"
   },
+  "repositoryOptions": [
+    {
+      "url": "https://git.example.com/team/service-a.git",
+      "branches": ["main", "develop", "release"]
+    },
+    {
+      "url": "git@git.example.com:team/service-b.git",
+      "branches": ["main", "hotfix"]
+    }
+  ],
+  "defaultUsers": [
+    {
+      "username": "alice",
+      "password": "ChangeMe123",
+      "displayName": "Alice",
+      "role": "member"
+    },
+    {
+      "username": "bob",
+      "password": "ChangeMe456",
+      "displayName": "Bob",
+      "role": "admin"
+    }
+  ],
   "retentionDays": 30,
   "backupIntervalHours": 24,
   "schedulerIntervalMs": 2000,

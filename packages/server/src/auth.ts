@@ -147,6 +147,36 @@ export class AuthService {
         log.warn("种子管理员正在使用默认密码 admin123，请立即通过配置或环境变量 PLATFORM_ADMIN_PASSWORD 修改。");
       }
     }
+    for (const item of this.config.defaultUsers ?? []) {
+      let clean: { username: string; password: string; displayName: string };
+      try {
+        clean = this.validateNewUser(item.username, item.password, item.displayName ?? "");
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        log.warn(`跳过无效的默认账号配置（${item.username || "未命名"}）：${reason}`);
+        continue;
+      }
+      // Only create accounts that do not exist yet. Existing users keep their
+      // current password (including passwords changed by the user), role and profile.
+      if (this.store.findUserByUsername(clean.username)) continue;
+      const role = item.role === "admin" ? "admin" : "member";
+      const { hash, salt } = hashPassword(clean.password);
+      try {
+        this.store.createUser({
+          id: uuid(),
+          tenantId: "default",
+          username: clean.username,
+          displayName: clean.displayName,
+          passwordHash: hash,
+          passwordSalt: salt,
+          role,
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("UNIQUE constraint failed: users.username")) continue;
+        throw error;
+      }
+      log.info(`已创建默认账号：${clean.username}（${role}）`);
+    }
     this.store.deleteExpiredSessions();
   }
 
