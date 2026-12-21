@@ -239,8 +239,28 @@ export class HcClient {
     return result.templates ?? [];
   }
 
-  async machineAdd(params: { name?: string; target?: string; via?: string; temporary?: boolean }): Promise<HcMachineView> {
-    return this.connection.rpc("machine.add", params, 90_000);
+  async machineAdd(params: {
+    name?: string;
+    target?: string;
+    via?: string;
+    session?: string;
+    temporary?: boolean;
+  }): Promise<HcMachineView> {
+    const request: Record<string, unknown> = {};
+    if (params.name) request.name = params.name;
+    if (params.target) request.target = params.target;
+    if (params.via) request.via = params.via;
+    if (params.session) request.session = params.session;
+    if (params.temporary) request.temporary = true;
+    const added = await this.connection.rpc<HcMachineView>("machine.add", request, 120_000);
+    try {
+      const machines = await this.listMachines();
+      const current = machines.find((machine) => machine.name === added.name);
+      if (current) return current;
+    } catch {
+      // Fall back to the add result if the follow-up list call fails.
+    }
+    return { ...added, state: added.state || "connected" };
   }
 
   async machineConnect(machine: string): Promise<HcMachineView> {

@@ -1,4 +1,4 @@
-import type { MachineCapabilities, MachineView } from "@platform/shared";
+import type { HcMachineView, MachineCapabilities, MachineView } from "@platform/shared";
 import type { PlatformConfig } from "../config.ts";
 import { requireAdmin, type AuthService, type RequestActor } from "../auth.ts";
 import type { EventBus } from "../bus.ts";
@@ -81,6 +81,26 @@ export interface MachinePatch {
   status?: "online" | "offline" | "maintenance";
   agentTypes?: string[];
   capabilities?: Record<string, unknown>;
+}
+
+export interface MachineCreateInput {
+  name?: string;
+  target?: string;
+  via?: string;
+  session?: string;
+  temporary?: boolean;
+  displayName?: string;
+  maxConcurrent?: number;
+  enabled?: boolean;
+}
+
+function hcErrorKind(error: unknown): string | undefined {
+  if (error && typeof error === "object" && "kind" in error) {
+    const kind = (error as { kind?: unknown }).kind;
+    if (typeof kind === "string" && kind) return kind;
+  }
+  const match = /\(([a-z_]+)\)/.exec(errorMessage(error));
+  return match?.[1];
 }
 
 export class MachineService {
@@ -293,6 +313,164 @@ export class MachineService {
       this.bus.publish({ type: "machine.updated", ts: Date.now(), payload: { machineId: machine.id } });
     }
     return this.store.listMachines();
+  }
+
+  private mapMachineAddError(error: unknown): HttpError {
+    const kind = hcErrorKind(error);
+    const detail = errorMessage(error);
+    switch (kind) {
+      case "name_taken":
+        return new HttpError(409, "HC 中已存在同名机器，请更换机器名称");
+      case "already_added":
+        return new HttpError(409, "该目标机器已在 HC 中添加过");
+      case "unreachable":
+        return new HttpError(502, `无法连接目标机器（unreachable）：${detail}`);
+      case "hc_missing":
+        return new HttpError(422, "目标机器未安装或缺少兼容版本的 herdr-core（hc_missing），请先在目标机器安装/更新 hc");
+      case "incompatible":
+        return new HttpError(422, `目标机器 herdr-core 版本不兼容（incompatible）：${detail}`);
+      case "invalid_params":
+        return new HttpError(400, `HC 拒绝添加机器参数（invalid_params）：${detail}`);
+      default:
+        return new HttpError(502, `添加机器失败：${detail}`);
+    }
+  }
+
+  async create(actor: RequestActor, input: MachineCreateInput): Promise<MachineView> {
+    requireAdmin(actor.user);
+    if (!this.hc.connected) throw new HttpError(503, "herdr-core 未连接，无法添加机器");
+    const str = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+    const name = str(input.name);
+    const target = str(input.target);
+    const via = str(input.via);
+    const session = str(input.session);
+    const displayNameInput = str(input.displayName);
+    if (/[\0\r\n]/.test(name + target + via + session + displayNameInput)) {
+      throw new HttpError(400, "机器参数不能包含换行或控制字符");
+    }
+    if (name.length > 64) throw new HttpError(400, "机器名称需为 1-64 个字符");
+    if (target.length > 512) throw new HttpError(400, "SSH 目标长度不能超过 512 个字符");
+    if (via.length > 2048) throw new HttpError(400, "连接命令长度不能超过 2048 个字符");
+    if (session.length > 128) throw new HttpError(400, "HC session 长度不能超过 128 个字符");
+    if (displayNameInput.length > 64) throw new HttpError(400, "显示名称需为 1-64 个字符");
+    if (target && via) throw new HttpError(400, "SSH 目标（target）与自定义连接命令（via）不能同时提供");
+    if (!target && !via) throw new HttpError(400, "请提供 SSH 目标（target）或自定义连接命令（via）");
+    if (via && !name) throw new HttpError(400, "使用自定义连接命令（via）时必须填写机器名称");
+    let maxConcurrent: number | undefined;
+    if (input.maxConcurrent !== undefined) {
+      const value = Number(input.maxConcurrent);
+      if (!Number.isFinite(value) || value < 1 || value > 64) throw new HttpError(400, "maxConcurrent 需在 1-64 之间");
+      maxConcurrent = Math.floor(value);
+    }
+    if (name) {
+      const existing = this.store.getMachineByHcName(name);
+      if (existing) throw new HttpError(409, `已存在名为 ${name} 的机器`);
+    }
+
+    let remote: HcMachineView;
+    try {
+      remote = await this.hc.machineAdd({
+        ...(name ? { name } : {}),
+        ...(target ? { target } : {}),
+        ...(via ? { via } : {}),
+        ...(session ? { session } : {}),
+        ...(input.temporary === true ? { temporary: true } : {}),
+      });
+    } catch (error) {
+      throw this.mapMachineAddError(error);
+    }
+    if (!remote?.name) throw new HttpError(502, "HC 未返回新机器信息");
+    if (this.refreshing) await this.refreshing.catch(() => undefined);
+
+    const existing = this.store.getMachineByHcName(remote.name);
+    const hcState = remote.state || "connected";
+    const hcOnline = hcState === "connected";
+    const id = existing?.id ?? uuid();
+    this.store.upsertMachine({
+      id,
+      hcName: remote.name,
+      displayName: existing?.displayName ?? (displayNameInput || remote.name),
+      status: existing?.status === "maintenance" ? "maintenance" : hcOnline ? "online" : "offline",
+      hcState,
+      hcVersion: remote.version ?? null,
+      host: remote.host ?? null,
+      maxConcurrent: existing?.maxConcurrent ?? maxConcurrent ?? 2,
+      enabled: existing?.enabled ?? input.enabled !== false,
+    });
+    const now = Date.now();
+    this.store.updateMachine(id, { lastSeenAt: now });
+    if (hcOnline) {
+      try {
+        const created = this.store.getMachine(id);
+        if (!created) throw new HttpError(500, "机器保存失败");
+        const probe = await this.probe(created);
+        const current = this.store.getMachine(id);
+        this.store.updateMachine(id, {
+          status: current?.status === "maintenance" ? "maintenance" : "online",
+          capabilities: probe.capabilities,
+          agentTypes: probe.agentTypes,
+          lastHealthAt: Date.now(),
+          lastSeenAt: Date.now(),
+          healthError: null,
+        });
+      } catch (error) {
+        const current = this.store.getMachine(id);
+        this.store.updateMachine(id, {
+          status: current?.status === "maintenance" ? "maintenance" : "offline",
+          lastHealthAt: Date.now(),
+          healthError: `能力探测失败：${errorMessage(error)}`,
+        });
+      }
+    } else {
+      this.store.updateMachine(id, {
+        lastHealthAt: Date.now(),
+        healthError: remote.why || `HC 状态：${hcState}`,
+      });
+    }
+
+    const machine = this.store.getMachine(id);
+    if (!machine) throw new HttpError(500, "机器保存失败");
+    this.auth.audit(actor, "machine.create", "machine", id, {
+      hcName: machine.hcName,
+      via: Boolean(via),
+      temporary: input.temporary === true,
+      hcState: machine.hcState,
+      status: machine.status,
+      healthError: machine.healthError,
+    });
+    this.bus.publish({ type: "machine.updated", ts: Date.now(), payload: { machineId: id } });
+    return machine;
+  }
+
+  async remove(actor: RequestActor, id: string): Promise<void> {
+    requireAdmin(actor.user);
+    const existing = this.store.getMachine(id);
+    if (!existing) throw new HttpError(404, "机器不存在");
+    if (existing.hcName === null) throw new HttpError(400, "不能移除本机机器");
+    if (existing.activeCount > 0) throw new HttpError(409, "该机器仍有活跃执行，无法移除");
+    if (this.store.hasPendingCleanupOnMachine(id)) {
+      throw new HttpError(409, "该机器仍被存在未完成清理的任务使用，无法移除");
+    }
+    if (!this.hc.connected) throw new HttpError(503, "herdr-core 未连接，无法移除机器");
+    try {
+      await this.hc.machineRm(existing.hcName);
+    } catch (error) {
+      if (hcErrorKind(error) !== "machine_unknown") {
+        throw new HttpError(502, `移除机器失败：${errorMessage(error)}`);
+      }
+    }
+    if (this.refreshing) await this.refreshing.catch(() => undefined);
+    this.store.deleteMachine(id);
+    for (const alert of this.store.listAlerts("open")) {
+      if ((alert.source === "machine" || alert.source === "machine_health") && alert.payload?.machineId === id) {
+        this.store.resolveAlert(alert.id);
+      }
+    }
+    this.auth.audit(actor, "machine.remove", "machine", id, {
+      hcName: existing.hcName,
+      displayName: existing.displayName,
+    });
+    this.bus.publish({ type: "machine.updated", ts: Date.now(), payload: { machineId: id, removed: true } });
   }
 
   async refreshOne(id: string): Promise<MachineView> {

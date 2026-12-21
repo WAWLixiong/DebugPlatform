@@ -48,6 +48,8 @@ export interface HcMachineView {
   version: string;
   state: string;
   why?: string | null;
+  session?: string | null;
+  since_ms?: number | null;
   via?: boolean;
   temporary?: boolean;
   keeps_running_after_logout?: boolean | null;

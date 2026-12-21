@@ -22,7 +22,7 @@ import type { PlatformStore } from "./store.ts";
 import { errorMessage, HttpError } from "./util.ts";
 import type { AttachmentService } from "./services/attachment_service.ts";
 import type { ExecutionService } from "./services/execution_service.ts";
-import type { MachinePatch, MachineService } from "./services/machine_service.ts";
+import type { MachineCreateInput, MachinePatch, MachineService } from "./services/machine_service.ts";
 import type { Maintenance } from "./services/maintenance.ts";
 import type { TaskService } from "./services/task_service.ts";
 
@@ -258,6 +258,32 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
         sendJson(res, 200, { user: actor!.user, config: publicConfig(config, deps.version) });
       },
     },
+    {
+      method: "POST",
+      pattern: /^\/api\/auth\/change-password$/,
+      handler: async ({ req, res, url, actor }) => {
+        const body = await readJsonBody(req);
+        const result = auth.changeOwnPassword(
+          actor!,
+          {
+            currentPassword:
+              body.currentPassword !== undefined
+                ? String(body.currentPassword)
+                : body.current_password !== undefined
+                  ? String(body.current_password)
+                  : undefined,
+            newPassword:
+              body.newPassword !== undefined
+                ? String(body.newPassword)
+                : body.new_password !== undefined
+                  ? String(body.new_password)
+                  : undefined,
+          },
+          extractToken(req, url),
+        );
+        sendJson(res, 200, { ok: true, ...result });
+      },
+    },
     // ---------------------------------------------------------------- users
     {
       method: "GET",
@@ -283,14 +309,15 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
     {
       method: "PATCH",
       pattern: /^\/api\/users\/([^/]+)$/,
-      handler: async ({ req, res, params, actor }) => {
+      handler: async ({ req, res, params, url, actor }) => {
         const body = await readJsonBody(req);
-        const patch: { enabled?: boolean; role?: "admin" | "member"; displayName?: string } = {};
+        const patch: { enabled?: boolean; role?: "admin" | "member"; displayName?: string; password?: string } = {};
         if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
         if (body.role === "admin" || body.role === "member") patch.role = body.role;
         if (body.displayName !== undefined) patch.displayName = String(body.displayName);
         else if (body.display_name !== undefined) patch.displayName = String(body.display_name);
-        const user = auth.updateUser(actor!, params[0]!, patch);
+        if (body.password !== undefined) patch.password = String(body.password);
+        const user = auth.updateUser(actor!, params[0]!, patch, extractToken(req, url));
         sendJson(res, 200, { user });
       },
     },
@@ -562,6 +589,27 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
     },
     {
       method: "POST",
+      pattern: /^\/api\/machines$/,
+      handler: async ({ req, res, actor }) => {
+        requireAdmin(actor!.user);
+        const body = await readJsonBody(req);
+        const input: MachineCreateInput = {};
+        if (body.name !== undefined) input.name = String(body.name);
+        if (body.target !== undefined) input.target = String(body.target);
+        if (body.via !== undefined) input.via = String(body.via);
+        if (body.session !== undefined) input.session = String(body.session);
+        if (body.temporary !== undefined) input.temporary = body.temporary === true || body.temporary === "true";
+        if (body.displayName !== undefined) input.displayName = String(body.displayName);
+        else if (body.display_name !== undefined) input.displayName = String(body.display_name);
+        if (body.maxConcurrent !== undefined) input.maxConcurrent = Number(body.maxConcurrent);
+        else if (body.max_concurrent !== undefined) input.maxConcurrent = Number(body.max_concurrent);
+        if (body.enabled !== undefined) input.enabled = body.enabled === true || body.enabled === "true";
+        const machine = await machines.create(actor!, input);
+        sendJson(res, 201, { machine });
+      },
+    },
+    {
+      method: "POST",
       pattern: /^\/api\/machines\/refresh$/,
       handler: async ({ res, actor }) => {
         requireAdmin(actor!.user);
@@ -606,6 +654,14 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
         if (body.capabilities !== undefined) patch.capabilities = body.capabilities as Record<string, unknown>;
         const machine = machines.patch(actor!, params[0]!, patch);
         sendJson(res, 200, { machine });
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: /^\/api\/machines\/([^/]+)$/,
+      handler: async ({ res, params, actor }) => {
+        await machines.remove(actor!, params[0]!);
+        sendJson(res, 200, { ok: true });
       },
     },
     // ---------------------------------------------------------------- agent sessions

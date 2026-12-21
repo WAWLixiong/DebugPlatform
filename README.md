@@ -42,7 +42,7 @@ npm run dev
 | 命令 | 作用 |
 | --- | --- |
 | `npm run typecheck` | 服务端 + 前端 TypeScript 类型检查 |
-| `npm test` | Vitest 单元测试（11 个文件、73 个用例） |
+| `npm test` | Vitest 单元测试（12 个文件、86 个用例） |
 | `npm run verify:hc` | 检查 HC 连接、hello、方法、机器、模板；写出 `hc-schema.json` |
 | `npm run install-templates` | 部署 15 个角色/Agent 模板到本机与已连接远端机器 |
 | `npm run smoke` | 真实端到端冒烟（独立 `.smoke/` 数据、端口 8791、真实 HC / WSL shell / 本机 opencode） |
@@ -165,6 +165,8 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 - 前端与后端规则一致：用户名 3–32 位字母/数字/下划线/点/连字符（`^[A-Za-z0-9_.-]{3,32}$`）；密码 8–128 位，注册需两次输入一致；显示名称去除首尾空白后最多 64 个字符，留空时使用用户名作为显示名。管理员创建用户（`POST /api/users`）执行相同的用户名/密码/显示名称校验。
 - 注册接口 `POST /api/auth/register` 校验失败返回 400，关闭注册返回 403，用户名已存在（含并发唯一约束冲突）返回 409，同一 IP 10 分钟内超过 10 次注册请求返回 429。
 - 注册成功创建 `default` 租户下的 `member` 角色账号，写入 `auth.register` 审计，并自动登录签发 `HttpOnly` 会话 Cookie（同时记录 `auth.login`）；成员无法访问 `/api/users` 等管理员接口（403），且只能看到自己创建的任务。
+- 所有已登录用户（包括普通成员）都可点击顶栏“修改密码”修改自己的密码（`POST /api/auth/change-password`，提交 `{ currentPassword, newPassword }`）：需校验当前密码，新密码符合 8–128 位且不能与当前密码相同；修改后保留当前会话、失效其他会话，审计 `auth.change_password` 仅记录 `passwordChanged: true` 与 `revokedSessions`，不记录明文密码。
+- 管理员可在「用户管理」页面点击“修改密码”（或调用 `PATCH /api/users/:id` 传入 `{ password }`，需符合 8–128 位规则）重置任意同租户用户密码：新密码使用 scrypt 重新加盐哈希存储；目标用户现有会话立即失效（管理员修改自己密码时保留当前会话）；审计 `user.update` 仅记录 `passwordChanged: true` 与 `revokedSessions` 数量，不记录明文密码。
 
 ### Agent 状态
 
@@ -183,11 +185,11 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 
 需要登录（Cookie `platform_session` 或 Bearer token）：
 
-- 账号：`POST /api/auth/logout`、`GET /api/auth/me`、`GET/POST /api/users`、`PATCH /api/users/:id`
+- 账号：`POST /api/auth/logout`、`GET /api/auth/me`、`POST /api/auth/change-password`（任意登录用户修改自己的密码，`{ currentPassword, newPassword }`）、`GET/POST /api/users`、`PATCH /api/users/:id`（可更新 `enabled` / `role` / `displayName` / `password`，密码 8–128 位）
 - 任务：`GET/POST /api/tasks`、`GET/PATCH /api/tasks/:id`、`POST /api/tasks/:id/start|cancel|rerun|complete|cleanup`、`GET /api/tasks/:id/executions|events|report|reports|telemetry`、`GET /api/tasks/:id/stream`（SSE）
 - Execution：`GET /api/executions/:id`、`POST /api/executions/:id/retry|cancel|message`、`GET /api/executions/:id/events|output`
 - 附件：`POST /api/attachments`、`GET /api/attachments/:id`、`GET /api/attachments/:id/download`、`DELETE /api/attachments/:id`
-- 机器：`GET /api/machines`、`GET /api/machines/:id`、`POST /api/machines/refresh`、`POST /api/machines/:id/refresh`、`PATCH /api/machines/:id`
+- 机器：`GET /api/machines`、`POST /api/machines`（管理员添加远端机器，`{ name?, target?, via?, session?, temporary? }`；`target` 与 `via` 二选一，`via` 必须带 `name`）、`GET /api/machines/:id`、`POST /api/machines/refresh`、`POST /api/machines/:id/refresh`、`PATCH /api/machines/:id`、`DELETE /api/machines/:id`（管理员移除远端机器；本机、仍有活跃执行或存在未完成清理任务时拒绝）
 - Agent Session：`GET /api/agent-sessions/:id`、`POST /api/agent-sessions/:id/attach|takeover|heartbeat|detach`、WS `/api/agent-sessions/:id/stream`
 - 运维（仅管理员）：`GET /api/audit`、`GET /api/alerts`、`POST /api/alerts/:id/resolve`、`GET /api/metrics`、`GET/POST /api/backups`、`GET /api/hc/status`
 - 全局事件：`GET /api/events`（SSE）
@@ -209,9 +211,10 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 ## 6. 权限、安全与多租户
 
 - 多租户：用户、任务、审计等均带 `tenantId`；默认单租户 `default`。
+- 机器管理（`#/machines`）：管理员可在页面点击“添加机器”，通过 `hc machine add` 接入远端机器——支持填写 SSH 目标（`user@host[:port]` 或 `~/.ssh/config` Host），或选择“自定义命令（via）”（例如 `wsl.exe -d Ubuntu -e sh -c`，此时必须填写机器名称）；可选填写目标机器上的 HC session、标记临时机器。添加成功后平台立即落库并探测 OS/home/node/git/sh/各 Agent 能力，失败信息记录在“最近健康检查”；页面还支持移除远端机器（`DELETE /api/machines/:id`，会调用 `hc machine rm` 让 HC 忘记该机器，但不会终止远端正在运行的终端；本机、仍有活跃执行或存在未完成清理任务的机器不可移除）。
 - 角色：`admin` 与 `member`。同租户内管理员可见全部任务与机器管理/用户管理/审计/告警/备份/HC 状态/指标；普通成员仅可见自己的任务并可使用任务、附件、终端（只读/接管自己的任务）；`rerun`/`complete`/`cleanup` 同样仅任务创建者或管理员可调用。
 - 多轮补充附件与普通附件走同一套安全校验（扫描、大小、哈希寻址、不可执行/zip 路径穿越拒绝），只能绑定一个任务，`rerun` 会拒绝已被其他任务占用的附件。
-- 密码使用 scrypt 加盐哈希；密码长度 8–128 位（注册与管理员创建用户统一校验）；会话 token 仅以哈希存库，Cookie 为 `HttpOnly`、`SameSite=Lax`；登录失败按 `IP|用户名` 限制 10 次/5 分钟，注册按 IP 限制 10 次/10 分钟。
+- 密码使用 scrypt 加盐哈希；密码长度 8–128 位（注册、管理员创建用户与管理员修改密码统一校验）；管理员修改密码后目标用户现有会话失效（修改自己密码时保留当前会话），审计不记录明文；会话 token 仅以哈希存库，Cookie 为 `HttpOnly`、`SameSite=Lax`；登录失败按 `IP|用户名` 限制 10 次/5 分钟，注册按 IP 限制 10 次/10 分钟。
 - 附件以不可信输入处理：扫描拒绝可执行内容、脚本 shebang、危险扩展名/MIME 与 zip 路径穿越；压缩包不会自动解压或执行，仅原样传给 Agent；下载强制 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`。
 - 每个 Execution 使用独立远端 UUID 目录，仓库 URL/分支/commit 做参数校验（最多 10 个仓库，拒绝重复条目与 option-like 输入），每次 attempt 的仓库检出目录独立。
 - 所有输入（终端控制、消息）有大小限制并审计；Terminal 默认只读、单控制者租约。
@@ -245,7 +248,7 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 在当前环境（Windows + Node 24.21 + HC 0.1.23 + WSL + opencode 2.2.7）已实际通过：
 
 - `npm run typecheck`：通过
-- `npm test`：11 个测试文件、73 个用例全部通过（含旧库幂等迁移与报告轮次回填、多轮报告指针保护、当前轮次聚合过滤、补充/重跑/完成/清理/告警恢复/telemetry/审计/指标、`cleanupTaskResources` 终端与工作目录清理、多轮 Prompt 注入、自定义交互式 Agent 模板命名与启动参数、用户注册成功/自动登录/审计/关闭注册/重名/校验/限流）
+- `npm test`：12 个测试文件、86 个用例全部通过（含旧库幂等迁移与报告轮次回填、多轮报告指针保护、当前轮次聚合过滤、补充/重跑/完成/清理/告警恢复/telemetry/审计/指标、`cleanupTaskResources` 终端与工作目录清理、多轮 Prompt 注入、自定义交互式 Agent 模板命名与启动参数、用户注册成功/自动登录/审计/关闭注册/重名/校验/限流、管理员修改密码/权限/弱密码/会话失效/自身会话保留/审计脱敏、普通用户自助修改密码/校验当前密码/会话保留与失效/审计脱敏、机器添加/移除与 HC 错误映射/权限/活跃执行保护）
 - `npm run verify:hc`：HC 0.1.23，36 个方法全部存在，事件订阅成功
 - `npm run install-templates`：本机与 WSL 各部署 15 个模板
 - `npm run smoke`：真实链路通过（含真实本机 `opencode`）
@@ -253,6 +256,9 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
   - 草稿编辑：旧 `repository` 字段创建自动归一化为 `repositories`，PATCH 支持多仓库全量替换、删除与旧字段兼容，附件解绑/替换、items 替换通过；非草稿 PATCH 返回 409。
   - 状态守卫：草稿调用 `complete`/`rerun`/`cleanup` 均返回 409；`awaiting_confirmation` 调用 `cleanup` 返回 409，空补充 `rerun` 返回 400，非法 `round` 查询分别返回 400/404。
   - 用户注册：`GET /api/auth/config` 返回 `allowRegistration=true`；弱密码注册 400、重复用户名 409、合法注册 201 并自动登录为 `member`（`/api/auth/me` 校验显示名与角色）、退出后成员密码登录成功；成员访问 `/api/users` 403、任务列表不含管理员任务，访问管理员草稿任务返回 403。
+  - 用户密码修改：成员调用 `PATCH /api/users/:id` 改密返回 403；管理员提交弱密码返回 400；管理员重置成员密码后，成员旧会话访问 `/api/auth/me` 返回 401、旧密码登录返回 401、新密码登录成功；审计 `user.update` 含 `passwordChanged=true` 且不含明文密码。
+  - 普通用户自助修改密码：成员提交错误当前密码或弱新密码返回 400；正确修改后当前会话仍有效、旧密码登录返回 401、新密码登录成功；审计 `auth.change_password` 含 `passwordChanged=true` 且不含明文密码。
+  - 机器管理：成员调用 `POST /api/machines` 返回 403；管理员空参数添加返回 400、重复 `hcName` 返回 409、删除本机返回 400。
 - 自定义交互式 Agent：单测覆盖 `codeagent` 配置经 `createAdapter` 生成独立模板名（`ip-log-codeagent` 不与 `ip-log-opencode` 冲突）、命令行/参数与模板 Markdown 使用自定义 `command`/`args`，以及异常 agent key 的模板名 slug 化。
   - 多轮真实执行（WSL `shell`）：第 1 轮完成进入 `awaiting_confirmation`（`reportHistory` 1 条、`telemetry` 正常、`cleanup=not_started`）；上传新附件并 `POST /rerun` 后 `currentRound=2`、`supplementCount=1`、`rerunCount=1`，补充条目与附件关联，事件顺序 `task.supplement_added` → `task.rerun_requested` → `task.rerun_started`，审计 `task.rerun`；第 2 轮执行 Prompt 持久化且包含第 2 轮说明、补充文本、补充附件与“上一轮报告（第 1 轮）”，第 1 轮 Prompt 不包含这些内容；第 2 轮报告与历史报告并存（`GET /report?round=1|2`、`GET /reports`），第 1 轮报告 id/摘要保持不变；`telemetry` 的 `roundStats` 第 1 轮为 `superseded`+`rerunTriggered=true`、第 2 轮为 `awaiting_confirmation`，事件计数与 marks 正确。
   - 标记完成与清理（WSL `shell`）：`POST /complete` 返回 `status=completed`、`confirmedAt/confirmedBy`、`cleanup.status=completed`、`attempts=1`、`errors=[]`；实际检查 `~/.herdr-issue-platform/workspaces/<taskId>` 已从 WSL 删除（`removed`）；对照所有 Execution 的 `terminalAddress` 确认 HC 中已不存在平台终端且按 `issue_platform=1 + task_id` 标签查询为空（未触碰用户终端）；报告/证据与对象存储中的终端输出快照在清理后仍可读取；`complete`/`cleanup` 幂等，完成后 `rerun` 返回 409；审计包含 `task.rerun`/`task.complete`/`task.cleanup`（`completed`），无残留 `task_cleanup` 开放告警，metrics 新指标正确（`confirmedTasks/totalSupplements/totalReruns/cleanupFailures/cleanupFailedTasks` 等）。
@@ -270,7 +276,7 @@ hc-schema.json            HC 方法基线（verify:hc 生成）
 - **Windows 上前端构建 / Vitest 报 Rollup 原生二进制被 Application Control 拦截**：
   - 前端构建使用 `scripts/build-web.mjs`（esbuild），不依赖 Rollup 原生 `.node`；`vite dev` 仍可用。
   - Vitest 依赖 Vite→Rollup；根 `package.json` 通过 npm alias 使用 `@rollup/wasm-node`（`"rollup": "npm:@rollup/wasm-node@^4.71.1"`）绕过原生二进制限制。
-- **无法自助注册 / 登录页没有注册入口**：确认 `platform.config.json` 中 `allowRegistration` 为 `true`（默认即 `true`；环境变量 `PLATFORM_ALLOW_REGISTRATION` 会覆盖配置，设为 `0` 可关闭），并访问 `GET /api/auth/config` 确认返回 `allowRegistration: true`；关闭时由管理员在「用户」页面创建账号。
+- **无法自助注册 / 登录页没有注册入口**：确认 `platform.config.json` 中 `allowRegistration` 为 `true`（默认即 `true`；环境变量 `PLATFORM_ALLOW_REGISTRATION` 会覆盖配置，设为 `0` 可关闭），并访问 `GET /api/auth/config` 确认返回 `allowRegistration: true`；关闭时由管理员在「用户管理」页面创建账号。
 - **注册返回 429**：同一 IP 在 10 分钟内最多 10 次注册请求（含校验失败/重名等尝试），请等待窗口过期后重试。
 - **端口占用**：修改 `platform.config.json` 的 `port` 或设置 `PLATFORM_PORT`。
 - **冒烟脚本**：`npm run smoke` 会清空 `.smoke/` 并使用端口 8791；如 opencode 不可用可 `SMOKE_OPENCODE=0 npm run smoke`。冒烟完成后服务进程会被终止，但 `.smoke/` 下的任务 JSON 与日志保留用于排查。

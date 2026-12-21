@@ -872,12 +872,15 @@ async function main() {
   await expectStatus("member users list forbidden", 403, () => api("GET", "/api/users"));
   const memberTasks = await api("GET", "/api/tasks");
   if (memberTasks.tasks.length !== 0) fail("new member should not see admin tasks");
+  await expectStatus("member machine add forbidden", 403, () =>
+    api("POST", "/api/machines", { json: { name: "smoke-vps", target: "smoke@127.0.0.1" } }),
+  );
   await api("POST", "/api/auth/logout", { json: {} });
   const memberLogin = await api("POST", "/api/auth/login", {
     json: { username: "smoke_member", password: "smokePass123" },
   });
   if (memberLogin.user?.role !== "member") fail("registered member login failed");
-  const memberCookie = cookie;
+  let memberCookie = cookie;
   log("registration ok: weak 400, duplicate 409, member 201 + auto-login, login works, /api/users 403");
 
   const login = await api("POST", "/api/auth/login", { json: { username: "admin", password: "admin123" } });
@@ -886,6 +889,73 @@ async function main() {
   const me = await api("GET", "/api/auth/me");
   if (me.user.username !== "admin" || me.user.role !== "admin") fail("unexpected /api/auth/me");
   log(`logged in as ${me.user.username} (${me.user.role}), summaryMode=${me.config.summaryMode}`);
+
+  // Admin password reset: permissions, validation, session revocation, audit redaction.
+  cookie = memberCookie;
+  await expectStatus("member cannot change passwords", 403, () =>
+    api("PATCH", `/api/users/${registered.user.id}`, { json: { password: "hackedPass1" } }),
+  );
+  cookie = adminCookie;
+  await expectStatus("weak reset password rejected", 400, () =>
+    api("PATCH", `/api/users/${registered.user.id}`, { json: { password: "short" } }),
+  );
+  const reset = await api("PATCH", `/api/users/${registered.user.id}`, {
+    json: { password: "smokeNewPass456" },
+  });
+  if (reset.user?.id !== registered.user.id) fail("password reset returned wrong user");
+  cookie = memberCookie;
+  await expectStatus("member session revoked after password reset", 401, () => api("GET", "/api/auth/me"));
+  await expectStatus("old password rejected after reset", 401, () =>
+    api("POST", "/api/auth/login", { json: { username: "smoke_member", password: "smokePass123" } }),
+  );
+  const memberRelogin = await api("POST", "/api/auth/login", {
+    json: { username: "smoke_member", password: "smokeNewPass456" },
+  });
+  if (memberRelogin.user?.role !== "member") fail("member login with reset password failed");
+  memberCookie = cookie;
+  cookie = adminCookie;
+  const updateAudit = await api("GET", "/api/audit?action=user.update&limit=50");
+  const resetAudit = updateAudit.logs.find(
+    (entry) => entry.action === "user.update" && entry.resourceId === registered.user.id,
+  );
+  if (!resetAudit?.detail?.passwordChanged) fail("password reset audit missing passwordChanged");
+  if (JSON.stringify(resetAudit).includes("smokeNewPass456")) fail("audit leaked plaintext password");
+  log("password reset ok: 403/400 guards, sessions revoked, old password rejected, new login works, audit redacted");
+
+  // Member self-service password change.
+  cookie = memberCookie;
+  await expectStatus("member self change wrong current password", 400, () =>
+    api("POST", "/api/auth/change-password", {
+      json: { currentPassword: "wrongPass1", newPassword: "smokeSelfPass789" },
+    }),
+  );
+  await expectStatus("member self change weak new password", 400, () =>
+    api("POST", "/api/auth/change-password", {
+      json: { currentPassword: "smokeNewPass456", newPassword: "short" },
+    }),
+  );
+  const selfChange = await api("POST", "/api/auth/change-password", {
+    json: { currentPassword: "smokeNewPass456", newPassword: "smokeSelfPass789" },
+  });
+  if (selfChange.ok !== true) fail("member self password change failed");
+  const memberStill = await api("GET", "/api/auth/me");
+  if (memberStill.user.username !== "smoke_member") fail("member session should stay logged in after self change");
+  await expectStatus("old member password rejected after self change", 401, () =>
+    api("POST", "/api/auth/login", { json: { username: "smoke_member", password: "smokeNewPass456" } }),
+  );
+  const memberFinal = await api("POST", "/api/auth/login", {
+    json: { username: "smoke_member", password: "smokeSelfPass789" },
+  });
+  if (memberFinal.user?.role !== "member") fail("member login with self-changed password failed");
+  memberCookie = cookie;
+  cookie = adminCookie;
+  const selfAudit = await api("GET", "/api/audit?action=auth.change_password&limit=50");
+  const selfEntry = selfAudit.logs.find(
+    (entry) => entry.action === "auth.change_password" && entry.userId === registered.user.id,
+  );
+  if (!selfEntry?.detail?.passwordChanged) fail("self password change audit missing passwordChanged");
+  if (JSON.stringify(selfEntry).includes("smokeSelfPass789")) fail("self password audit leaked plaintext");
+  log("member self-service password change ok: wrong/weak 400, current session kept, old password rejected, new login works, audit redacted");
 
   // Wait for machine capability probing.
   let machines = [];
@@ -900,6 +970,22 @@ async function main() {
     1500,
   );
   log(`machines: ${machines.map((m) => `${m.displayName}[${m.agentTypes.join("|") || "none"}]`).join(", ")}`);
+
+  // Machine add/remove endpoint guards (without mutating the real HC machine list).
+  await expectStatus("empty machine add rejected", 400, () => api("POST", "/api/machines", { json: {} }));
+  const remoteMachine = machines.find((m) => m.hcName);
+  if (remoteMachine) {
+    await expectStatus("duplicate machine name rejected", 409, () =>
+      api("POST", "/api/machines", { json: { name: remoteMachine.hcName, target: "smoke@127.0.0.1" } }),
+    );
+  }
+  const localMachine = machines.find((m) => m.hcName === null);
+  if (localMachine) {
+    await expectStatus("local machine removal rejected", 400, () =>
+      api("DELETE", `/api/machines/${localMachine.id}`),
+    );
+  }
+  log("machine add/remove guards ok: empty 400, duplicate 409, local removal 400, member 403");
 
   // Attachment upload (raw body) + unsafe attachment rejection.
   const uploaded = { attachment: await uploadLog() };

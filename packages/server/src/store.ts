@@ -635,7 +635,16 @@ export class PlatformStore {
     return rows.map((row) => publicUser(mapUser(row)));
   }
 
-  updateUser(id: string, patch: { enabled?: boolean; role?: "admin" | "member"; displayName?: string }): UserView | null {
+  updateUser(
+    id: string,
+    patch: {
+      enabled?: boolean;
+      role?: "admin" | "member";
+      displayName?: string;
+      passwordHash?: string;
+      passwordSalt?: string;
+    },
+  ): UserView | null {
     const sets: string[] = [];
     const values: unknown[] = [];
     if (patch.enabled !== undefined) {
@@ -649,6 +658,14 @@ export class PlatformStore {
     if (patch.displayName !== undefined) {
       sets.push("display_name = ?");
       values.push(patch.displayName);
+    }
+    if (patch.passwordHash !== undefined) {
+      sets.push("password_hash = ?");
+      values.push(patch.passwordHash);
+    }
+    if (patch.passwordSalt !== undefined) {
+      sets.push("password_salt = ?");
+      values.push(patch.passwordSalt);
     }
     if (sets.length > 0) {
       values.push(id);
@@ -685,6 +702,17 @@ export class PlatformStore {
 
   deleteSession(id: string): void {
     this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+  }
+
+  deleteSessionsForUser(userId: string, exceptTokenHash?: string): number {
+    if (exceptTokenHash) {
+      const result = this.db
+        .prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+        .run(userId, exceptTokenHash);
+      return Number(result.changes ?? 0);
+    }
+    const result = this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    return Number(result.changes ?? 0);
   }
 
   deleteExpiredSessions(): number {
@@ -1068,6 +1096,24 @@ export class PlatformStore {
       this.db.prepare(`UPDATE machines SET ${sets.join(", ")} WHERE id = ?`).run(...(values as never[]));
     }
     return this.getMachine(id);
+  }
+
+  deleteMachine(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM machines WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  hasPendingCleanupOnMachine(machineId: string): boolean {
+    const rows = this.db
+      .prepare(
+        `SELECT t.status, t.cleanup_json
+         FROM tasks t
+         WHERE EXISTS (SELECT 1 FROM executions e WHERE e.task_id = t.id AND e.machine_id = ?)`,
+      )
+      .all(machineId) as Row[];
+    return rows.some(
+      (row) => s(row.status) !== "completed" || parseStoredCleanup(row.cleanup_json).status !== "completed",
+    );
   }
 
   countActiveByMachine(machineId: string): number {

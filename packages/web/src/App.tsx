@@ -4,8 +4,8 @@ import {
   AuditOutlined,
   DesktopOutlined,
   FileSearchOutlined,
+  LockOutlined,
   LogoutOutlined,
-  PlusOutlined,
   SettingOutlined,
   TeamOutlined,
 } from "@ant-design/icons";
@@ -19,6 +19,7 @@ import { MachinesPage } from "./MachinesPage";
 import { OpsPage } from "./OpsPage";
 import { AuditPage } from "./AuditPage";
 import { UsersPage } from "./UsersPage";
+import { ChangePasswordModal } from "./ChangePasswordModal";
 
 const { Sider, Header, Content } = Layout;
 
@@ -45,6 +46,7 @@ export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
 
   const refreshMe = useCallback(async () => {
     try {
@@ -191,11 +193,6 @@ export function App() {
                       ? "用户管理"
                       : "审计日志"}
             </Typography.Text>
-            {path === "/tasks" || path === "/tasks/new" ? (
-              <Button size="small" type="primary" ghost icon={<PlusOutlined />} onClick={() => navigate("/tasks/new")}>
-                新建任务
-              </Button>
-            ) : null}
           </Space>
           <Space size={10}>
             <Tag color={isAdmin ? "blue" : "default"}>{isAdmin ? "管理员" : "成员"}</Tag>
@@ -203,6 +200,9 @@ export function App() {
               {me.user.displayName || me.user.username}
               <span className="muted">（{me.user.username}）</span>
             </span>
+            <Button size="small" icon={<LockOutlined />} onClick={() => setChangingPassword(true)}>
+              修改密码
+            </Button>
             <Button size="small" icon={<LogoutOutlined />} onClick={() => void logout()}>
               退出
             </Button>
@@ -210,6 +210,7 @@ export function App() {
         </Header>
         <Content className="app-content">{page}</Content>
       </Layout>
+      <ChangePasswordModal open={changingPassword} onClose={() => setChangingPassword(false)} />
     </Layout>
   );
 }

@@ -167,3 +167,134 @@ describe("AuthService registration", () => {
     expect(created.role).toBe("member");
   });
 });
+
+describe("AuthService password updates", () => {
+  it("allows admins to reset another user's password, revokes sessions and never audits plaintext", () => {
+    const member = auth.register({ username: "carol", password: "carolPass1" }, "127.0.0.1");
+    const secondLogin = auth.login("carol", "carolPass1", "127.0.0.1");
+    const admin = auth.login("admin", "admin123", "127.0.0.1");
+    const adminActor = { user: admin.user, ip: "127.0.0.1" };
+    const previousHash = store.getUserRecord(member.user.id)!.passwordHash;
+
+    const updated = auth.updateUser(
+      adminActor,
+      member.user.id,
+      { password: "brandNewPass9" },
+      admin.token,
+    );
+    expect(updated.id).toBe(member.user.id);
+    expect(store.getUserRecord(member.user.id)!.passwordHash).not.toBe(previousHash);
+    expect(store.getUserRecord(member.user.id)!.passwordHash).not.toContain("brandNewPass9");
+
+    expect(auth.authenticate(member.token)).toBeNull();
+    expect(auth.authenticate(secondLogin.token)).toBeNull();
+    expectHttpError(() => auth.login("carol", "carolPass1", "127.0.0.1"), 401);
+    expect(auth.login("carol", "brandNewPass9", "127.0.0.1").user.username).toBe("carol");
+
+    const audit = store.listAudit({ action: "user.update" });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]!.detail).toMatchObject({ passwordChanged: true, revokedSessions: 2 });
+    const serialized = JSON.stringify(audit[0]);
+    expect(serialized).not.toContain("brandNewPass9");
+    expect(serialized).not.toContain("carolPass1");
+  });
+
+  it("keeps the current session when an admin changes their own password", () => {
+    const current = auth.login("admin", "admin123", "127.0.0.1");
+    const other = auth.login("admin", "admin123", "127.0.0.1");
+    const adminActor = { user: current.user, ip: "127.0.0.1" };
+
+    auth.updateUser(adminActor, current.user.id, { password: "newAdminPass1" }, current.token);
+
+    expect(auth.authenticate(current.token)?.username).toBe("admin");
+    expect(auth.authenticate(other.token)).toBeNull();
+    expectHttpError(() => auth.login("admin", "admin123", "127.0.0.1"), 401);
+    expect(auth.login("admin", "newAdminPass1", "127.0.0.1").user.role).toBe("admin");
+    const audit = store.listAudit({ action: "user.update" });
+    expect(audit[0]!.detail).toMatchObject({ passwordChanged: true, revokedSessions: 1 });
+    expect(JSON.stringify(audit[0])).not.toContain("newAdminPass1");
+  });
+
+  it("rejects weak passwords and non-admin updates, and keeps sessions on profile-only updates", () => {
+    const member = auth.register({ username: "dave", password: "davePass12" }, "127.0.0.1");
+    const admin = auth.login("admin", "admin123", "127.0.0.1");
+    const adminActor = { user: admin.user, ip: null };
+
+    expectHttpError(() => auth.updateUser(adminActor, member.user.id, { password: "1234567" }), 400, "8-128");
+    expectHttpError(
+      () => auth.updateUser(adminActor, member.user.id, { password: "x".repeat(129) }),
+      400,
+      "8-128",
+    );
+    expectHttpError(
+      () => auth.updateUser({ user: member.user, ip: null }, member.user.id, { password: "validPass1" }),
+      403,
+      "管理员",
+    );
+    expect(auth.authenticate(member.token)?.username).toBe("dave");
+
+    const updated = auth.updateUser(adminActor, member.user.id, { displayName: "Dave" });
+    expect(updated.displayName).toBe("Dave");
+    expect(auth.authenticate(member.token)?.username).toBe("dave");
+    const audit = store.listAudit({ action: "user.update" });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]!.detail).toEqual({ displayName: "Dave" });
+  });
+});
+
+describe("AuthService self-service password change", () => {
+  it("lets members change their own password, keeps the current session and revokes others", () => {
+    const member = auth.register({ username: "erin", password: "erinPass12" }, "127.0.0.1");
+    const other = auth.login("erin", "erinPass12", "127.0.0.1");
+    const actor = { user: member.user, ip: "127.0.0.1" };
+
+    expectHttpError(
+      () => auth.changeOwnPassword(actor, { currentPassword: "wrongPass1", newPassword: "erinNewPass1" }, member.token),
+      400,
+      "当前密码",
+    );
+    expectHttpError(
+      () => auth.changeOwnPassword(actor, { currentPassword: "erinPass12", newPassword: "short" }, member.token),
+      400,
+      "8-128",
+    );
+    expectHttpError(
+      () => auth.changeOwnPassword(actor, { currentPassword: "erinPass12", newPassword: "erinPass12" }, member.token),
+      400,
+      "不能与当前密码相同",
+    );
+
+    const result = auth.changeOwnPassword(
+      actor,
+      { currentPassword: "erinPass12", newPassword: "erinNewPass1" },
+      member.token,
+    );
+    expect(result.revokedSessions).toBe(1);
+    expect(auth.authenticate(member.token)?.username).toBe("erin");
+    expect(auth.authenticate(other.token)).toBeNull();
+    expectHttpError(() => auth.login("erin", "erinPass12", "127.0.0.1"), 401);
+    expect(auth.login("erin", "erinNewPass1", "127.0.0.1").user.username).toBe("erin");
+
+    const audit = store.listAudit({ action: "auth.change_password" });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]!.userId).toBe(member.user.id);
+    expect(audit[0]!.detail).toMatchObject({ passwordChanged: true, revokedSessions: 1 });
+    const serialized = JSON.stringify(audit[0]);
+    expect(serialized).not.toContain("erinPass12");
+    expect(serialized).not.toContain("erinNewPass1");
+  });
+
+  it("lets admins change their own password through the self-service endpoint", () => {
+    const admin = auth.login("admin", "admin123", "127.0.0.1");
+    const actor = { user: admin.user, ip: null };
+    const result = auth.changeOwnPassword(
+      actor,
+      { currentPassword: "admin123", newPassword: "adminNewPass1" },
+      admin.token,
+    );
+    expect(result.revokedSessions).toBe(0);
+    expect(auth.authenticate(admin.token)?.role).toBe("admin");
+    expectHttpError(() => auth.login("admin", "admin123", "127.0.0.1"), 401);
+    expect(auth.login("admin", "adminNewPass1", "127.0.0.1").user.role).toBe("admin");
+  });
+});

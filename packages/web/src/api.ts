@@ -145,6 +145,10 @@ export const authApi = {
     }),
   logout: () => api<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
   me: () => api<MeResponse>("/api/auth/me"),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    api<{ ok: boolean; revokedSessions: number }>("/api/auth/change-password", {
+      body: { currentPassword, newPassword },
+    }),
 };
 
 // ------------------------------------------------------------------ tasks
@@ -227,6 +231,8 @@ export const attachmentApi = {
 // ------------------------------------------------------------------ machines
 export const machineApi = {
   list: () => api<{ machines: MachineView[] }>("/api/machines"),
+  create: (body: Record<string, unknown>) =>
+    api<{ machine: MachineView }>("/api/machines", { method: "POST", body }),
   refreshAll: () => api<{ machines: MachineView[] }>("/api/machines/refresh", { method: "POST", body: {} }),
   refresh: (id: string) =>
     api<{ machine: MachineView }>(`/api/machines/${encodeURIComponent(id)}/refresh`, {
@@ -235,6 +241,8 @@ export const machineApi = {
     }),
   patch: (id: string, body: Record<string, unknown>) =>
     api<{ machine: MachineView }>(`/api/machines/${encodeURIComponent(id)}`, { method: "PATCH", body }),
+  remove: (id: string) =>
+    api<{ ok: boolean }>(`/api/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 // ------------------------------------------------------------------ agent sessions

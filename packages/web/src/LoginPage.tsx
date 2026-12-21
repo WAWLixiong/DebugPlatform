@@ -173,7 +173,7 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
           </p>
         ) : null}
         <p className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: "center" }}>
-          首次启动默认管理员账号 admin / admin123，请在「用户」页面及时修改。
+          首次启动默认管理员账号 admin / admin123，请在「用户管理」页面及时修改。
         </p>
       </div>
     </div>

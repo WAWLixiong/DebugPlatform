@@ -26,6 +26,11 @@ interface CreateUserForm {
   role: "admin" | "member";
 }
 
+interface ChangePasswordForm {
+  password: string;
+  confirmPassword: string;
+}
+
 export function UsersPage({ me }: PageProps) {
   const { message, modal } = AntApp.useApp();
   const [users, setUsers] = useState<UserView[]>([]);
@@ -33,7 +38,10 @@ export function UsersPage({ me }: PageProps) {
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<UserView | null>(null);
+  const [passwordSaving, setPasswordSaving] = useState(false);
   const [form] = Form.useForm<CreateUserForm>();
+  const [passwordForm] = Form.useForm<ChangePasswordForm>();
 
   const load = useCallback(
     async (silent = false) => {
@@ -124,6 +132,32 @@ export function UsersPage({ me }: PageProps) {
     }
   };
 
+  const changePassword = async () => {
+    if (!passwordTarget) return;
+    let values: ChangePasswordForm;
+    try {
+      values = await passwordForm.validateFields();
+    } catch {
+      return;
+    }
+    const target = passwordTarget;
+    setPasswordSaving(true);
+    try {
+      await userApi.update(target.id, { password: values.password });
+      message.success(
+        target.id === me.user.id
+          ? "密码已修改，当前会话保持登录，其他会话已失效"
+          : `已重置 ${target.username} 的密码，该用户现有会话已失效`,
+      );
+      setPasswordTarget(null);
+      passwordForm.resetFields();
+    } catch (err) {
+      message.error(errorText(err));
+    } finally {
+      setPasswordSaving(false);
+    }
+  };
+
   const columns: ColumnsType<UserView> = [
     {
       title: "用户",
@@ -193,6 +227,25 @@ export function UsersPage({ me }: PageProps) {
       width: 170,
       render: (value: number) => formatTs(value),
     },
+    {
+      title: "操作",
+      key: "actions",
+      width: 120,
+      fixed: "right",
+      render: (_value, record) => (
+        <Button
+          type="link"
+          size="small"
+          disabled={savingId !== null || passwordSaving}
+          onClick={() => {
+            passwordForm.resetFields();
+            setPasswordTarget(record);
+          }}
+        >
+          修改密码
+        </Button>
+      ),
+    },
   ];
 
   return (
@@ -200,7 +253,7 @@ export function UsersPage({ me }: PageProps) {
       <div className="page-head">
         <div>
           <h2 className="page-title">用户管理</h2>
-          <div className="page-subtitle">简单账号体系：管理员可创建/禁用用户与调整角色；租户内数据隔离</div>
+          <div className="page-subtitle">简单账号体系：管理员可创建/禁用用户、调整角色与修改密码；租户内数据隔离</div>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
@@ -226,9 +279,66 @@ export function UsersPage({ me }: PageProps) {
         columns={columns}
         dataSource={users}
         pagination={false}
-        scroll={{ x: 950 }}
+        scroll={{ x: 1080 }}
         locale={{ emptyText: "暂无用户" }}
       />
+
+      <Modal
+        open={passwordTarget !== null}
+        title={passwordTarget ? `修改密码 · ${passwordTarget.username}` : "修改密码"}
+        okText="确认修改"
+        cancelText="取消"
+        confirmLoading={passwordSaving}
+        onOk={() => void changePassword()}
+        onCancel={() => {
+          if (!passwordSaving) setPasswordTarget(null);
+        }}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={
+            passwordTarget?.id === me.user.id
+              ? "修改当前账号密码后，当前会话保持登录，其他设备上的会话将失效。"
+              : "修改后该用户现有会话将立即失效，需要使用新密码重新登录。"
+          }
+        />
+        <Form<ChangePasswordForm>
+          form={passwordForm}
+          layout="vertical"
+          style={{ marginTop: 12 }}
+        >
+          <Form.Item
+            name="password"
+            label="新密码"
+            rules={[
+              { required: true, message: "请输入新密码" },
+              { min: 8, message: "密码长度需为 8-128 位" },
+              { max: 128, message: "密码长度需为 8-128 位" },
+            ]}
+          >
+            <Input.Password autoComplete="new-password" />
+          </Form.Item>
+          <Form.Item
+            name="confirmPassword"
+            label="确认新密码"
+            dependencies={["password"]}
+            rules={[
+              { required: true, message: "请再次输入新密码" },
+              ({ getFieldValue }) => ({
+                validator(_rule, value) {
+                  if (!value || getFieldValue("password") === value) return Promise.resolve();
+                  return Promise.reject(new Error("两次输入的密码不一致"));
+                },
+              }),
+            ]}
+          >
+            <Input.Password autoComplete="new-password" />
+          </Form.Item>
+        </Form>
+      </Modal>
 
       <Modal
         open={creating}

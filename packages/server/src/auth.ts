@@ -246,14 +246,18 @@ export class AuthService {
     return publicUser(session.user);
   }
 
+  validatePassword(password: string): void {
+    if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+      throw new HttpError(400, "密码长度需为 8-128 位");
+    }
+  }
+
   validateNewUser(username: string, password: string, displayName: string): { username: string; password: string; displayName: string } {
     const name = username.trim();
     if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(name)) {
       throw new HttpError(400, "用户名需为 3-32 位字母、数字、下划线、点或连字符");
     }
-    if (password.length < 8 || password.length > 128) {
-      throw new HttpError(400, "密码长度需为 8-128 位");
-    }
+    this.validatePassword(password);
     const display = displayName.trim();
     if (display.length > 64) {
       throw new HttpError(400, "显示名称不能超过 64 个字符");
@@ -315,16 +319,71 @@ export class AuthService {
     return created;
   }
 
-  updateUser(actor: RequestActor, userId: string, patch: { enabled?: boolean; role?: "admin" | "member"; displayName?: string }): UserView {
+  updateUser(
+    actor: RequestActor,
+    userId: string,
+    patch: { enabled?: boolean; role?: "admin" | "member"; displayName?: string; password?: string },
+    currentToken?: string | null,
+  ): UserView {
     requireAdmin(actor.user);
     const target = this.store.getUserRecord(userId);
     if (!target || target.tenantId !== actor.user.tenantId) throw new HttpError(404, "用户不存在");
     if (target.id === actor.user.id && patch.enabled === false) throw new HttpError(400, "不能禁用当前登录账号");
     if (target.id === actor.user.id && patch.role === "member") throw new HttpError(400, "不能降级当前登录的管理员账号");
-    const updated = this.store.updateUser(userId, patch);
+    const { password, ...rest } = patch;
+    let storePatch: {
+      enabled?: boolean;
+      role?: "admin" | "member";
+      displayName?: string;
+      passwordHash?: string;
+      passwordSalt?: string;
+    } = rest;
+    if (password !== undefined) {
+      this.validatePassword(password);
+      const { hash, salt } = hashPassword(password);
+      storePatch = { ...storePatch, passwordHash: hash, passwordSalt: salt };
+    }
+    const updated = this.store.updateUser(userId, storePatch);
     if (!updated) throw new HttpError(404, "用户不存在");
-    this.audit(actor, "user.update", "user", userId, { ...patch });
+    let revokedSessions = 0;
+    if (password !== undefined) {
+      // Changing a password invalidates existing sessions. When an admin changes
+      // their own password, keep the session that issued this request.
+      const keepTokenHash = target.id === actor.user.id && currentToken ? hashToken(currentToken) : undefined;
+      revokedSessions = this.store.deleteSessionsForUser(userId, keepTokenHash);
+    }
+    const detail: Record<string, unknown> = { ...rest };
+    if (password !== undefined) {
+      detail.passwordChanged = true;
+      detail.revokedSessions = revokedSessions;
+    }
+    this.audit(actor, "user.update", "user", userId, detail);
     return updated;
+  }
+
+  changeOwnPassword(
+    actor: RequestActor,
+    input: { currentPassword?: string; newPassword?: string },
+    currentToken: string | null,
+  ): { revokedSessions: number } {
+    const record = this.store.getUserRecord(actor.user.id);
+    if (!record || record.tenantId !== actor.user.tenantId) throw new HttpError(404, "用户不存在");
+    const currentPassword = input.currentPassword ?? "";
+    if (!verifyPassword(currentPassword, record.passwordHash, record.passwordSalt)) {
+      throw new HttpError(400, "当前密码不正确");
+    }
+    const newPassword = input.newPassword ?? "";
+    this.validatePassword(newPassword);
+    if (newPassword === currentPassword) {
+      throw new HttpError(400, "新密码不能与当前密码相同");
+    }
+    const { hash, salt } = hashPassword(newPassword);
+    this.store.updateUser(record.id, { passwordHash: hash, passwordSalt: salt });
+    // Keep the session that issued this request, revoke all other sessions.
+    const keepTokenHash = currentToken ? hashToken(currentToken) : undefined;
+    const revokedSessions = this.store.deleteSessionsForUser(record.id, keepTokenHash);
+    this.audit(actor, "auth.change_password", "user", record.id, { passwordChanged: true, revokedSessions });
+    return { revokedSessions };
   }
 
   listUsers(actor: RequestActor): UserView[] {

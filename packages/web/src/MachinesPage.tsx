@@ -7,6 +7,8 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
+  Radio,
   Select,
   Space,
   Switch,
@@ -15,7 +17,7 @@ import {
   Tooltip,
   Typography,
 } from "antd";
-import { EditOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import type { MachineView } from "@platform/shared";
 import { errorText, formatTs, machineApi } from "./api";
@@ -30,6 +32,14 @@ interface MachineFormValues {
   agentTypes: string[];
 }
 
+interface CreateMachineFormValues {
+  name?: string;
+  target?: string;
+  via?: string;
+  session?: string;
+  temporary?: boolean;
+}
+
 export function MachinesPage({ me }: PageProps) {
   const { message } = AntApp.useApp();
   const [machines, setMachines] = useState<MachineView[]>([]);
@@ -39,7 +49,12 @@ export function MachinesPage({ me }: PageProps) {
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<MachineView | null>(null);
   const [saving, setSaving] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createMode, setCreateMode] = useState<"ssh" | "via">("ssh");
+  const [createSaving, setCreateSaving] = useState(false);
+  const [removingId, setRemovingId] = useState<string | null>(null);
   const [form] = Form.useForm<MachineFormValues>();
+  const [createForm] = Form.useForm<CreateMachineFormValues>();
   const isAdmin = me.user.role === "admin";
 
   const load = useCallback(
@@ -94,6 +109,64 @@ export function MachinesPage({ me }: PageProps) {
     }
   };
 
+  const openCreate = () => {
+    setCreateMode("ssh");
+    createForm.resetFields();
+    createForm.setFieldsValue({ name: "", target: "", via: "", session: "", temporary: false });
+    setCreating(true);
+  };
+
+  const saveCreate = async () => {
+    let values: CreateMachineFormValues;
+    try {
+      values = await createForm.validateFields();
+    } catch {
+      return;
+    }
+    setCreateSaving(true);
+    try {
+      const name = values.name?.trim();
+      const session = values.session?.trim();
+      const payload: Record<string, unknown> = { temporary: Boolean(values.temporary) };
+      if (name) payload.name = name;
+      if (session) payload.session = session;
+      if (createMode === "via") payload.via = values.via?.trim();
+      else payload.target = values.target?.trim();
+      const data = await machineApi.create(payload);
+      setMachines((prev) => {
+        const exists = prev.some((item) => item.id === data.machine.id);
+        return exists
+          ? prev.map((item) => (item.id === data.machine.id ? data.machine : item))
+          : [...prev, data.machine];
+      });
+      if (data.machine.healthError) {
+        message.warning(`已添加机器 ${data.machine.displayName}，但${data.machine.healthError}`);
+      } else {
+        message.success(`已添加机器 ${data.machine.displayName}`);
+      }
+      setCreating(false);
+      createForm.resetFields();
+      void load(true);
+    } catch (err) {
+      message.error(errorText(err));
+    } finally {
+      setCreateSaving(false);
+    }
+  };
+
+  const removeMachine = async (machine: MachineView) => {
+    setRemovingId(machine.id);
+    try {
+      await machineApi.remove(machine.id);
+      setMachines((prev) => prev.filter((item) => item.id !== machine.id));
+      message.success(`已移除机器 ${machine.displayName}`);
+    } catch (err) {
+      message.error(errorText(err));
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
   const openEdit = (machine: MachineView) => {
     setEditing(machine);
     form.setFieldsValue({
@@ -136,13 +209,23 @@ export function MachinesPage({ me }: PageProps) {
     {
       title: "机器",
       key: "name",
+      width: 190,
       render: (_value, record) => (
-        <Space direction="vertical" size={0}>
-          <Typography.Text strong>{record.displayName}</Typography.Text>
-          <span className="muted mono">
-            {record.hcName ?? "local"} · {record.host ?? "-"}
-          </span>
-        </Space>
+        <div style={{ minWidth: 0 }}>
+          <Tooltip title={record.displayName}>
+            <Typography.Text strong style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {record.displayName}
+            </Typography.Text>
+          </Tooltip>
+          <Tooltip title={`${record.hcName ?? "local"} · ${record.host ?? "-"}`}>
+            <span
+              className="muted mono"
+              style={{ display: "block", fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            >
+              {record.hcName ?? "local"} · {record.host ?? "-"}
+            </span>
+          </Tooltip>
+        </div>
       ),
     },
     {
@@ -190,15 +273,30 @@ export function MachinesPage({ me }: PageProps) {
     {
       title: "运行时",
       key: "runtime",
-      width: 210,
+      width: 240,
       render: (_value, record) => {
         const caps = record.capabilities;
+        const runtimeLines = [
+          { label: "node", value: caps.node ?? "无" },
+          { label: "git", value: caps.git ?? "无" },
+          { label: "sh", value: caps.shell ?? "无" },
+        ];
         return (
-          <Space direction="vertical" size={0} style={{ fontSize: 12 }}>
-            <span className="muted mono">node: {caps.node ?? "无"}</span>
-            <span className="muted mono">git: {caps.git ?? "无"}</span>
-            <span className="muted mono">sh: {caps.shell ?? "无"}</span>
-          </Space>
+          <div style={{ fontSize: 12, minWidth: 0 }}>
+            {runtimeLines.map((line) => {
+              const text = `${line.label}: ${line.value}`;
+              return (
+                <Tooltip key={line.label} title={text}>
+                  <div
+                    className="muted mono"
+                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "100%" }}
+                  >
+                    {text}
+                  </div>
+                </Tooltip>
+              );
+            })}
+          </div>
         );
       },
     },
@@ -207,7 +305,7 @@ export function MachinesPage({ me }: PageProps) {
       key: "concurrency",
       width: 90,
       render: (_value, record) => (
-        <span>
+        <span style={{ whiteSpace: "nowrap" }}>
           {record.activeCount} / {record.maxConcurrent}
         </span>
       ),
@@ -217,20 +315,42 @@ export function MachinesPage({ me }: PageProps) {
       key: "health",
       width: 190,
       render: (_value, record) => (
-        <Space direction="vertical" size={0}>
-          <span style={{ fontSize: 12 }}>{formatTs(record.lastHealthAt)}</span>
+        <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+          <span style={{ fontSize: 12, whiteSpace: "nowrap" }}>{formatTs(record.lastHealthAt)}</span>
           {record.healthError ? (
             <Tooltip title={record.healthError}>
-              <Typography.Text type="danger" style={{ fontSize: 12 }} ellipsis>
+              <span
+                style={{
+                  display: "block",
+                  fontSize: 12,
+                  color: "#dc2626",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  maxWidth: "100%",
+                }}
+              >
                 {record.healthError}
-              </Typography.Text>
+              </span>
             </Tooltip>
           ) : (
-            <span className="muted" style={{ fontSize: 12 }}>
-              HC 版本 {record.hcVersion ?? "-"}
-            </span>
+            <Tooltip title={`HC 版本 ${record.hcVersion ?? "-"}`}>
+              <span
+                className="muted"
+                style={{
+                  display: "block",
+                  fontSize: 12,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  maxWidth: "100%",
+                }}
+              >
+                HC 版本 {record.hcVersion ?? "-"}
+              </span>
+            </Tooltip>
           )}
-        </Space>
+        </div>
       ),
     },
     {
@@ -244,23 +364,55 @@ export function MachinesPage({ me }: PageProps) {
           {
             title: "操作",
             key: "actions",
-            width: 160,
+            width: 230,
             fixed: "right" as const,
-            render: (_value: unknown, record: MachineView) => (
-              <Space size={4}>
-                <Button
-                  size="small"
-                  icon={<SyncOutlined />}
-                  loading={refreshingId === record.id}
-                  onClick={() => void refreshOne(record)}
-                >
-                  刷新
-                </Button>
-                <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(record)}>
-                  编辑
-                </Button>
-              </Space>
-            ),
+            render: (_value: unknown, record: MachineView) => {
+              const removeDisabled = record.hcName === null || record.activeCount > 0;
+              const removeTip =
+                record.hcName === null
+                  ? "本机机器不能移除"
+                  : record.activeCount > 0
+                    ? "仍有活跃执行，暂不能移除"
+                    : "从 HC 与平台移除该机器";
+              return (
+                <Space size={4}>
+                  <Button
+                    size="small"
+                    icon={<SyncOutlined />}
+                    loading={refreshingId === record.id}
+                    onClick={() => void refreshOne(record)}
+                  >
+                    刷新
+                  </Button>
+                  <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(record)}>
+                    编辑
+                  </Button>
+                  <Tooltip title={removeTip}>
+                    <span>
+                      <Popconfirm
+                        title={`移除机器 ${record.displayName}？`}
+                        description="仅从 HC 与平台移除记录，远端终端不会被终止。"
+                        okText="移除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        disabled={removeDisabled}
+                        onConfirm={() => void removeMachine(record)}
+                      >
+                        <Button
+                          size="small"
+                          danger
+                          icon={<DeleteOutlined />}
+                          loading={removingId === record.id}
+                          disabled={removeDisabled}
+                        >
+                          移除
+                        </Button>
+                      </Popconfirm>
+                    </span>
+                  </Tooltip>
+                </Space>
+              );
+            },
           },
         ]
       : []),
@@ -276,11 +428,16 @@ export function MachinesPage({ me }: PageProps) {
           </div>
         </div>
         <Space>
+          {isAdmin ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+              添加机器
+            </Button>
+          ) : null}
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
             刷新列表
           </Button>
           {isAdmin ? (
-            <Button type="primary" loading={refreshingAll} onClick={() => void refreshAll()}>
+            <Button loading={refreshingAll} onClick={() => void refreshAll()}>
               探测全部机器
             </Button>
           ) : null}
@@ -297,9 +454,92 @@ export function MachinesPage({ me }: PageProps) {
         columns={columns}
         dataSource={machines}
         pagination={false}
-        scroll={{ x: 1200 }}
+        tableLayout="fixed"
+        scroll={{ x: 1500 }}
         locale={{ emptyText: "暂无机器，请确认 herdr-core 已启动并已连接远程机器" }}
       />
+
+      <Modal
+        open={creating}
+        title="添加机器"
+        okText="添加"
+        cancelText="取消"
+        confirmLoading={createSaving}
+        onOk={() => void saveCreate()}
+        onCancel={() => setCreating(false)}
+        destroyOnClose
+        width={560}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="通过 herdr-core 添加远端机器：SSH 模式填写 ssh 目标；自定义命令（via）模式需填写名称，例如 WSL。"
+        />
+        <Form<CreateMachineFormValues>
+          form={createForm}
+          layout="vertical"
+          initialValues={{ temporary: false }}
+        >
+          <Form.Item label="连接方式">
+            <Radio.Group
+              value={createMode}
+              onChange={(event) => setCreateMode(event.target.value as "ssh" | "via")}
+              optionType="button"
+              buttonStyle="solid"
+              options={[
+                { label: "SSH 目标", value: "ssh" },
+                { label: "自定义命令（via）", value: "via" },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label="机器名称"
+            tooltip={createMode === "via" ? "使用自定义命令时必填" : "留空则使用目标主机名"}
+            rules={[
+              { required: createMode === "via", message: "使用自定义命令时必须填写机器名称" },
+              { max: 64, message: "机器名称不能超过 64 个字符" },
+            ]}
+          >
+            <Input maxLength={64} placeholder="例如 wsl、vps、build-01" allowClear />
+          </Form.Item>
+          {createMode === "ssh" ? (
+            <Form.Item
+              name="target"
+              label="SSH 目标"
+              rules={[{ required: true, whitespace: true, message: "请输入 SSH 目标" }]}
+              extra="支持 user@host、user@host:port，或 ~/.ssh/config 中的 Host"
+            >
+              <Input placeholder="例如 root@10.0.0.7:22" allowClear />
+            </Form.Item>
+          ) : (
+            <Form.Item
+              name="via"
+              label="连接命令"
+              rules={[{ required: true, whitespace: true, message: "请输入自定义连接命令" }]}
+              extra="命令需双向透传字节且不交互，远程 shell 行会作为最后一个参数追加；例如 wsl.exe -d Ubuntu -e sh -c"
+            >
+              <Input placeholder="wsl.exe -d Ubuntu -e sh -c" allowClear />
+            </Form.Item>
+          )}
+          <Form.Item
+            name="session"
+            label="HC Session（可选）"
+            rules={[{ max: 128, message: "HC session 不能超过 128 个字符" }]}
+          >
+            <Input maxLength={128} placeholder="留空使用目标机器的默认 HC session" allowClear />
+          </Form.Item>
+          <Form.Item
+            name="temporary"
+            label="临时机器"
+            valuePropName="checked"
+            tooltip="标记为 short-lived sandbox，便于与长期机器区分"
+          >
+            <Switch />
+          </Form.Item>
+        </Form>
+      </Modal>
 
       <Modal
         open={editing !== null}
