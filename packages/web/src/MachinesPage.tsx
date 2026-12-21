@@ -40,6 +40,18 @@ interface CreateMachineFormValues {
   temporary?: boolean;
 }
 
+const sshCodeStyle = {
+  margin: "4px 0 8px",
+  padding: "6px 8px",
+  borderRadius: 4,
+  background: "rgba(0, 0, 0, 0.04)",
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  fontSize: 12,
+  lineHeight: 1.5,
+  whiteSpace: "pre-wrap" as const,
+  wordBreak: "break-all" as const,
+};
+
 export function MachinesPage({ me }: PageProps) {
   const { message } = AntApp.useApp();
   const [machines, setMachines] = useState<MachineView[]>([]);
@@ -505,14 +517,44 @@ export function MachinesPage({ me }: PageProps) {
             <Input maxLength={64} placeholder="例如 wsl、vps、build-01" allowClear />
           </Form.Item>
           {createMode === "ssh" ? (
-            <Form.Item
-              name="target"
-              label="SSH 目标"
-              rules={[{ required: true, whitespace: true, message: "请输入 SSH 目标" }]}
-              extra="支持 user@host、user@host:port，或 ~/.ssh/config 中的 Host"
-            >
-              <Input placeholder="例如 root@10.0.0.7:22" allowClear />
-            </Form.Item>
+            <>
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="如何放置 SSH 公钥"
+                description={
+                  <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                    <div>
+                      平台通过运行 HC 的中心服务器以非交互方式 SSH 连接目标机器，无法输入登录密码。请先在中心服务器准备 SSH 公钥，并把公钥放到目标机器：
+                    </div>
+                    <div style={{ marginTop: 6 }}>1. 在中心服务器生成（已有可跳过）并查看公钥：</div>
+                    <pre style={sshCodeStyle}>{"ssh-keygen -t ed25519\ncat ~/.ssh/id_ed25519.pub"}</pre>
+                    <div>
+                      2. 将公钥追加到目标机器的 <code>~/.ssh/authorized_keys</code>：
+                    </div>
+                    <pre style={sshCodeStyle}>ssh-copy-id -i ~/.ssh/id_ed25519.pub user@目标主机</pre>
+                    <div>或手动追加：</div>
+                    <pre style={sshCodeStyle}>
+                      {"cat ~/.ssh/id_ed25519.pub | ssh user@目标主机 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'"}
+                    </pre>
+                    <div>3. 验证免密登录通过后，在下方填写目标：</div>
+                    <pre style={sshCodeStyle}>ssh -o BatchMode=yes user@目标主机 true</pre>
+                    <div className="muted">
+                      如使用其他密钥文件名（例如 id_rsa.pub），请相应替换命令中的文件名。
+                    </div>
+                  </div>
+                }
+              />
+              <Form.Item
+                name="target"
+                label="SSH 目标"
+                rules={[{ required: true, whitespace: true, message: "请输入 SSH 目标" }]}
+                extra="支持 user@host、user@host:port，或 ~/.ssh/config 中的 Host"
+              >
+                <Input placeholder="例如 root@10.0.0.7:22" allowClear />
+              </Form.Item>
+            </>
           ) : (
             <Form.Item
               name="via"
