@@ -106,6 +106,7 @@ connection.on("down", (reason: unknown) => {
 const server = createPlatformServer({
   store,
   config,
+  configFile: loaded.file,
   auth,
   bus,
   tasks,

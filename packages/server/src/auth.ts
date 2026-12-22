@@ -106,6 +106,11 @@ export function requireAdmin(user: UserView): void {
   if (!isAdmin(user)) throw new HttpError(403, "需要管理员权限");
 }
 
+export interface DefaultUserSeedResult {
+  created: string[];
+  skipped: Array<{ username: string; reason: string }>;
+}
+
 export interface LoginResult {
   user: UserView;
   token: string;
@@ -147,18 +152,35 @@ export class AuthService {
         log.warn("种子管理员正在使用默认密码 admin123，请立即通过配置或环境变量 PLATFORM_ADMIN_PASSWORD 修改。");
       }
     }
+    this.seedDefaultUsers();
+    this.store.deleteExpiredSessions();
+  }
+
+  /**
+   * Creates accounts configured in config.defaultUsers. Safe to call at startup
+   * and again after an admin updates the configuration: existing usernames are
+   * never overwritten or have their password/role/display name reset.
+   */
+  seedDefaultUsers(): DefaultUserSeedResult {
+    const result: DefaultUserSeedResult = { created: [], skipped: [] };
+    if ((this.config.defaultUsers ?? []).length > 0) this.store.ensureTenant("default", "默认租户");
     for (const item of this.config.defaultUsers ?? []) {
       let clean: { username: string; password: string; displayName: string };
       try {
         clean = this.validateNewUser(item.username, item.password, item.displayName ?? "");
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        log.warn(`跳过无效的默认账号配置（${item.username || "未命名"}）：${reason}`);
+        const username = item.username || "未命名";
+        log.warn(`跳过无效的默认账号配置（${username}）：${reason}`);
+        result.skipped.push({ username, reason });
         continue;
       }
       // Only create accounts that do not exist yet. Existing users keep their
       // current password (including passwords changed by the user), role and profile.
-      if (this.store.findUserByUsername(clean.username)) continue;
+      if (this.store.findUserByUsername(clean.username)) {
+        result.skipped.push({ username: clean.username, reason: "用户已存在，未覆盖" });
+        continue;
+      }
       const role = item.role === "admin" ? "admin" : "member";
       const { hash, salt } = hashPassword(clean.password);
       try {
@@ -172,12 +194,16 @@ export class AuthService {
           role,
         });
       } catch (error) {
-        if (error instanceof Error && error.message.includes("UNIQUE constraint failed: users.username")) continue;
+        if (error instanceof Error && error.message.includes("UNIQUE constraint failed: users.username")) {
+          result.skipped.push({ username: clean.username, reason: "用户已存在，未覆盖" });
+          continue;
+        }
         throw error;
       }
+      result.created.push(clean.username);
       log.info(`已创建默认账号：${clean.username}（${role}）`);
     }
-    this.store.deleteExpiredSessions();
+    return result;
   }
 
   private checkRateLimit(key: string): void {

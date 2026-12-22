@@ -60,6 +60,14 @@ export interface RerunTaskInput extends CreateTaskInput {
 export interface CreateTaskInput {
   title?: unknown;
   description?: unknown;
+  occurredAt?: unknown;
+  occurred_at?: unknown;
+  romVersion?: unknown;
+  rom_version?: unknown;
+  executionTimeoutSeconds?: unknown;
+  execution_timeout_seconds?: unknown;
+  executionTimeoutSec?: unknown;
+  execution_timeout_sec?: unknown;
   items?: unknown;
   attachmentIds?: unknown;
   attachment_ids?: unknown;
@@ -137,6 +145,59 @@ function roundSeconds(ms: number): number {
 function numericPayload(payload: Record<string, unknown> | null, key: string): number | null {
   const value = payload?.[key];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function normalizeOccurredAt(raw: unknown, required: boolean): string | null {
+  if (raw === null || raw === undefined || (typeof raw === "string" && !raw.trim())) {
+    if (required) throw new HttpError(400, "问题发生时间点不能为空");
+    return null;
+  }
+  if (typeof raw !== "string") throw new HttpError(400, "问题发生时间点格式不正确");
+  const text = raw.trim();
+  if (text.length > 64) throw new HttpError(400, "问题发生时间点格式不正确");
+  const ms = Date.parse(text);
+  if (!Number.isFinite(ms)) throw new HttpError(400, "问题发生时间点格式不正确（需为 ISO 8601 时间）");
+  return new Date(ms).toISOString();
+}
+
+function normalizeRomVersion(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") throw new HttpError(400, "ROM 版本格式不正确");
+  const text = raw.trim();
+  if (!text) return null;
+  if (text.length > 120) throw new HttpError(400, "ROM 版本过长（最多 120 字符）");
+  if (/[\r\n\0]/.test(text)) throw new HttpError(400, "ROM 版本含非法字符");
+  return text;
+}
+
+function normalizeExecutionTimeoutSeconds(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "string" && !raw.trim()) return null;
+  const value = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
+  if (!Number.isFinite(value) || !Number.isInteger(value)) {
+    throw new HttpError(400, "运行执行时长必须是整数秒");
+  }
+  if (value < 1 || value > 86400) {
+    throw new HttpError(400, "运行执行时长需在 1 到 86400 秒之间");
+  }
+  return value;
+}
+
+function resolveExecutionTimeoutInput(source: {
+  executionTimeoutSeconds?: unknown;
+  execution_timeout_seconds?: unknown;
+  executionTimeoutSec?: unknown;
+  execution_timeout_sec?: unknown;
+}): unknown {
+  for (const raw of [
+    source.executionTimeoutSeconds,
+    source.execution_timeout_seconds,
+    source.executionTimeoutSec,
+    source.execution_timeout_sec,
+  ]) {
+    if (raw !== undefined) return raw;
+  }
+  return undefined;
 }
 
 function normalizeSupplementText(input: RerunTaskInput): string {
@@ -412,6 +473,11 @@ export class TaskService {
     if (title.length > 200) throw new HttpError(400, "问题标题过长（最多 200 字符）");
     const description = typeof input.description === "string" ? input.description.trim() : "";
     if (description.length > 20_000) throw new HttpError(400, "问题描述过长（最多 20000 字符）");
+    const occurredAt = normalizeOccurredAt(input.occurredAt ?? input.occurred_at, true)!;
+    const romVersion = normalizeRomVersion(input.romVersion ?? input.rom_version);
+    const executionTimeoutSeconds = normalizeExecutionTimeoutSeconds(
+      resolveExecutionTimeoutInput(input),
+    );
     const rawKey = input.idempotencyKey ?? input.idempotency_key;
     const idempotencyKey =
       typeof rawKey === "string" && rawKey.trim() ? rawKey.trim().slice(0, 200) : null;
@@ -437,6 +503,9 @@ export class TaskService {
         tenantId: actor.user.tenantId,
         title,
         description,
+        occurredAt,
+        romVersion,
+        executionTimeoutSeconds,
         status: "draft",
         createdBy: actor.user.id,
         repositories,
@@ -457,6 +526,9 @@ export class TaskService {
       attachments: attachmentIds.length,
       hasRepository: repositories.length > 0,
       repositoryCount: repositories.length,
+      occurredAt,
+      romVersion,
+      executionTimeoutSeconds,
     });
     this.event(task.id, "task.created", { by: actor.user.username, title: task.title });
     this.publishTask(task.id);
@@ -496,6 +568,19 @@ export class TaskService {
       if (description.length > 20_000) throw new HttpError(400, "问题描述过长（最多 20000 字符）");
       update.description = description;
       changedFields.push("description");
+    }
+    if (patch.occurredAt !== undefined || patch.occurred_at !== undefined) {
+      update.occurredAt = normalizeOccurredAt(patch.occurredAt ?? patch.occurred_at, true);
+      changedFields.push("occurredAt");
+    }
+    if (patch.romVersion !== undefined || patch.rom_version !== undefined) {
+      update.romVersion = normalizeRomVersion(patch.romVersion ?? patch.rom_version);
+      changedFields.push("romVersion");
+    }
+    const timeoutPatch = resolveExecutionTimeoutInput(patch);
+    if (timeoutPatch !== undefined) {
+      update.executionTimeoutSeconds = normalizeExecutionTimeoutSeconds(timeoutPatch);
+      changedFields.push("executionTimeoutSeconds");
     }
     if (patch.repositories !== undefined) {
       update.repositories = validateRepositories(patch.repositories);
@@ -720,9 +805,7 @@ export class TaskService {
         if (!existingIds.has(id)) newAttachments.push(attachment);
       }
     }
-    if (!supplementText && newAttachmentIds.length === 0) {
-      throw new HttpError(400, "请补充文字说明或上传新的附件后再重新运行");
-    }
+    const hasSupplement = Boolean(supplementText) || newAttachmentIds.length > 0;
     const nextRound = Math.max(1, Math.floor(current.currentRound ?? 1)) + 1;
     const rawAgent = input.agentType ?? input.agent_type;
     let agentType =
@@ -738,16 +821,17 @@ export class TaskService {
       agentType = previousAnalyses[previousAnalyses.length - 1]?.agentType ?? this.config.defaultAgent;
     }
     const existingItems = current.items ?? this.store.listTaskItems(taskId);
-    const supplementDescription = supplementText || "用户上传了新的补充附件";
-    const supplementContent: Record<string, unknown> = {
-      description: supplementDescription,
-      round: nextRound,
-      attachmentIds,
-    };
-    const itemsForPlan: TaskItemView[] = [
-      ...existingItems,
-      { id: "pending-supplement", taskId, category: "supplement", content: supplementContent },
-    ];
+    const supplementDescription = hasSupplement ? supplementText || "用户上传了新的补充附件" : null;
+    const supplementContent: Record<string, unknown> | null = supplementDescription
+      ? {
+          description: supplementDescription,
+          round: nextRound,
+          attachmentIds,
+        }
+      : null;
+    const itemsForPlan: TaskItemView[] = supplementContent
+      ? [...existingItems, { id: "pending-supplement", taskId, category: "supplement", content: supplementContent }]
+      : existingItems;
     const attachmentsForPlan: AttachmentView[] = [...existingAttachments, ...newAttachments];
     const plans = planExecutions({
       task: current,
@@ -765,16 +849,18 @@ export class TaskService {
         throw new HttpError(409, errorMessage(error));
       }
     }
-    this.store.appendTaskItem(taskId, {
-      id: uuid(),
-      category: "supplement",
-      content: supplementContent,
-    });
+    if (supplementContent) {
+      this.store.appendTaskItem(taskId, {
+        id: uuid(),
+        category: "supplement",
+        content: supplementContent,
+      });
+    }
     const previousReport = this.store.getReportByTask(taskId);
     this.store.updateTask(taskId, {
       status: "planning",
       currentRound: nextRound,
-      supplementCount: (current.supplementCount ?? 0) + 1,
+      supplementCount: hasSupplement ? (current.supplementCount ?? 0) + 1 : (current.supplementCount ?? 0),
       rerunCount: (current.rerunCount ?? 0) + 1,
       finishedAt: null,
       error: null,
@@ -783,19 +869,22 @@ export class TaskService {
       cleanup: defaultTaskCleanup(),
       telemetry: null,
     });
-    this.event(taskId, "task.supplement_added", {
-      round: nextRound,
-      description: supplementDescription,
-      attachmentIds,
-      newAttachmentIds,
-      by: actor.user.username,
-    });
+    if (supplementContent) {
+      this.event(taskId, "task.supplement_added", {
+        round: nextRound,
+        description: supplementDescription,
+        attachmentIds,
+        newAttachmentIds,
+        by: actor.user.username,
+      });
+    }
     this.event(taskId, "task.rerun_requested", {
       round: nextRound,
       fromRound: Math.max(1, Math.floor(current.currentRound ?? 1)),
       agentType,
       previousReportId: previousReport?.id ?? null,
       by: actor.user.username,
+      ...(hasSupplement ? {} : { withoutSupplement: true }),
     });
     // Update the task to the new round before cancelling old executions so
     // their settled callbacks cannot mark the new round as failed.
@@ -835,14 +924,16 @@ export class TaskService {
         agentType: exec.agentType,
         round: exec.round,
       })),
+      ...(hasSupplement ? {} : { withoutSupplement: true }),
     });
     this.auth.audit(actor, "task.rerun", "task", taskId, {
       round: nextRound,
       fromRound: Math.max(1, Math.floor(current.currentRound ?? 1)),
       agentType,
-      supplementLength: supplementDescription.length,
+      supplementLength: supplementText.length,
       attachmentIds,
       newAttachmentIds,
+      ...(hasSupplement ? {} : { withoutSupplement: true }),
       executionCount: created.length,
     });
     this.refreshTelemetry(taskId, { emitEvent: false });

@@ -24,11 +24,13 @@ import type { AttachmentService } from "./services/attachment_service.ts";
 import type { ExecutionService } from "./services/execution_service.ts";
 import type { MachineCreateInput, MachinePatch, MachineService } from "./services/machine_service.ts";
 import type { Maintenance } from "./services/maintenance.ts";
+import { AdminConfigService } from "./services/config_service.ts";
 import type { TaskService } from "./services/task_service.ts";
 
 export interface HttpDeps {
   store: PlatformStore;
   config: PlatformConfig;
+  configFile: string;
   auth: AuthService;
   bus: EventBus;
   tasks: TaskService;
@@ -160,6 +162,7 @@ function publicConfig(config: PlatformConfig, version: string): Record<string, u
     })),
     maxAttachmentBytes: config.maxAttachmentBytes,
     maxTaskExecutionCount: config.maxTaskExecutionCount,
+    defaultExecutionTimeoutSec: config.defaultExecutionTimeoutSec,
     summaryMode: config.summaryMode,
     hcExpectedVersion: config.hcExpectedVersion,
     leaseSeconds: config.leaseSeconds,
@@ -170,6 +173,7 @@ function publicConfig(config: PlatformConfig, version: string): Record<string, u
 
 export function createPlatformServer(deps: HttpDeps): http.Server {
   const { store, config, auth, bus, tasks, executions, attachments, machines, maintenance, hc } = deps;
+  const adminConfig = new AdminConfigService({ config, file: deps.configFile, auth });
 
   function loadSession(actor: RequestActor, id: string): AgentSessionView {
     const session = store.getAgentSession(id);
@@ -323,6 +327,35 @@ export function createPlatformServer(deps: HttpDeps): http.Server {
         if (body.password !== undefined) patch.password = String(body.password);
         const user = auth.updateUser(actor!, params[0]!, patch, extractToken(req, url));
         sendJson(res, 200, { user });
+      },
+    },
+    // ---------------------------------------------------------------- admin config
+    {
+      method: "GET",
+      pattern: /^\/api\/admin\/config$/,
+      handler: ({ res, actor }) => {
+        requireAdmin(actor!.user);
+        sendJson(res, 200, { config: adminConfig.view() });
+      },
+    },
+    {
+      method: "PUT",
+      pattern: /^\/api\/admin\/config$/,
+      handler: async ({ req, res, actor }) => {
+        requireAdmin(actor!.user);
+        const body = await readJsonBody(req);
+        const result = adminConfig.update(body);
+        auth.audit(actor!, "config.update", "platform_config", null, {
+          repositoryOptions: result.config.repositoryOptions.length,
+          repositoryUrls: result.config.repositoryOptions.map((item) => item.url),
+          defaultUsers: result.config.defaultUsers.map((item) => ({
+            username: item.username,
+            role: item.role,
+          })),
+          createdUsers: result.seed.created,
+          skippedUsers: result.seed.skipped,
+        });
+        sendJson(res, 200, result);
       },
     },
     // ---------------------------------------------------------------- tasks

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -39,6 +39,7 @@ import {
   type ManifestEntry,
 } from "../agent/mod.ts";
 import { buildExecutionPaths } from "./planner.ts";
+import { extractZipArchive, isZipArchiveFile } from "../archive.ts";
 import { parseExecutionResultText } from "../result.ts";
 import type { MachineService } from "./machine_service.ts";
 
@@ -64,6 +65,11 @@ const ALLOWED_AGENT_STATUS: AgentStatus[] = ["working", "idle", "done", "blocked
 // as smaller parts and concatenated on the target machine.
 const HC_FILE_WRITE_MAX_BYTES = 8 * 1024 * 1024;
 const ATTACHMENT_CHUNK_BYTES = 4 * 1024 * 1024;
+// HC's headless default is 200x120, which is far larger than the platform's
+// terminal viewer. Read-only observation cannot resize the remote terminal
+// (observe mode never types or resizes), so start platform terminals at a size
+// that fits the viewer and lets observers see the whole live screen.
+export const PLATFORM_TERMINAL_SIZE = { cols: 120, rows: 30 } as const;
 
 function mapAgentStatus(value: unknown): { status: AgentStatus; raw: HcStatus | null } {
   const normalized = normalizeHcStatus(value);
@@ -308,10 +314,24 @@ export class ExecutionService {
       await this.hc.writeFile({ on, path: join(paths.inputDir, ".keep"), data: Buffer.alloc(0) });
 
       // 2. Distribute attachments from object storage to the target machine.
+      // Zip attachments are safely pre-extracted by the platform into this
+      // Execution's isolated input directory before the Agent starts.
       const manifest: ManifestEntry[] = [];
       for (const att of attachments) {
+        if (attempt > 1) {
+          await this.removeRemoteDir(on, join(paths.inputDir, att.id), isWindows);
+        }
         const entry = await this.transferAttachment(on, att, paths, isWindows, join);
         manifest.push(entry);
+        if (entry.extracted) {
+          this.event(exec, "attachment_extracted", {
+            attachmentId: entry.id,
+            filename: entry.filename,
+            dir: entry.extracted.dir,
+            fileCount: entry.extracted.fileCount,
+            totalSize: entry.extracted.totalSize,
+          });
+        }
       }
 
       // 3. Clone and pin every requested repository when the execution needs code.
@@ -499,6 +519,7 @@ export class ExecutionService {
           on,
           name,
           labels,
+          size: { ...PLATFORM_TERMINAL_SIZE },
           env,
           timeoutSeconds: 100,
         });
@@ -514,6 +535,7 @@ export class ExecutionService {
           on,
           name,
           labels,
+          size: { ...PLATFORM_TERMINAL_SIZE },
           env,
           timeoutSeconds: 40,
         });
@@ -589,6 +611,90 @@ export class ExecutionService {
     }
   }
 
+  private async removeRemoteDir(on: string | null, remoteDir: string, isWindows: boolean): Promise<void> {
+    if (isWindows) {
+      const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        `if (Test-Path -LiteralPath ${quote(remoteDir)}) { Remove-Item -LiteralPath ${quote(remoteDir)} -Recurse -Force }`,
+      ].join("; ");
+      const result = await this.hc.exec({
+        on,
+        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        timeoutSeconds: 120,
+      });
+      if (result.code !== 0) {
+        throw new Error(
+          `failed to clean old attachment directory ${remoteDir}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`,
+        );
+      }
+      return;
+    }
+    const result = await this.hc.exec({
+      on,
+      argv: ["sh", "-c", 'rm -rf -- "$1"', "sh", remoteDir],
+      timeoutSeconds: 120,
+    });
+    if (result.code !== 0) {
+      throw new Error(
+        `failed to clean old attachment directory ${remoteDir}: ${(result.stderr || result.stdout).trim().slice(0, 500)}`,
+      );
+    }
+  }
+
+  private async transferLocalFile(
+    on: string | null,
+    sourcePath: string,
+    remotePath: string,
+    expectedSize: number,
+    expectedSha256: string,
+    chunkDir: string,
+    isWindows: boolean,
+    join: (...parts: string[]) => string,
+    label: string,
+  ): Promise<void> {
+    let size: number;
+    try {
+      size = statSync(sourcePath).size;
+    } catch {
+      throw new Error(`attachment object missing in object storage: ${label}`);
+    }
+    if (size !== expectedSize) {
+      throw new Error(`attachment object size mismatch for ${label}: expected ${expectedSize}, got ${size}`);
+    }
+    if (size <= HC_FILE_WRITE_MAX_BYTES) {
+      const data = readFileSync(sourcePath);
+      await this.hc.writeFile({ on, path: remotePath, data });
+      return;
+    }
+    const handle = await open(sourcePath, "r");
+    let parts = 0;
+    try {
+      const buffer = Buffer.allocUnsafe(ATTACHMENT_CHUNK_BYTES);
+      let offset = 0;
+      while (offset < size) {
+        const want = Math.min(ATTACHMENT_CHUNK_BYTES, size - offset);
+        const { bytesRead } = await handle.read(buffer, 0, want, offset);
+        if (bytesRead <= 0) throw new Error(`unexpected EOF while reading attachment ${label}`);
+        await this.hc.writeFile({
+          on,
+          path: join(chunkDir, `part-${String(parts).padStart(6, "0")}`),
+          data: buffer.subarray(0, bytesRead),
+        });
+        offset += bytesRead;
+        parts += 1;
+      }
+      if (isWindows) {
+        await this.concatChunksWindows(on, chunkDir, remotePath, size, expectedSha256);
+      } else {
+        await this.concatChunksPosix(on, chunkDir, remotePath, size, expectedSha256);
+      }
+    } finally {
+      await handle.close();
+    }
+    log.info(`已分块分发大附件 ${label}（${size} 字节，${parts} 块）到 ${remotePath}`);
+  }
+
   private async transferAttachment(
     on: string | null,
     att: AttachmentView & { objectKey: string },
@@ -597,60 +703,77 @@ export class ExecutionService {
     join: (...parts: string[]) => string,
   ): Promise<ManifestEntry> {
     const safeName = sanitizeFilename(att.filename);
-    const remotePath = join(paths.inputDir, att.id, safeName);
+    const attachmentDir = join(paths.inputDir, att.id);
+    const remotePath = join(attachmentDir, safeName);
     if (!isPathInside(paths.inputDir, remotePath)) {
       throw new Error(`attachment path escapes input directory: ${att.filename}`);
     }
     const sourcePath = this.storage.pathOf(att.objectKey);
-    let size: number;
-    try {
-      size = statSync(sourcePath).size;
-    } catch {
-      throw new Error(`attachment object missing in object storage: ${att.filename}`);
-    }
-    if (size !== att.size) {
-      throw new Error(`attachment object size mismatch for ${att.filename}: expected ${att.size}, got ${size}`);
-    }
-    if (size <= HC_FILE_WRITE_MAX_BYTES) {
-      const data = this.storage.get(att.objectKey);
-      await this.hc.writeFile({ on, path: remotePath, data });
-    } else {
-      const chunkDir = join(join(paths.inputDir, att.id), ".chunks");
-      const handle = await open(sourcePath, "r");
-      let parts = 0;
-      try {
-        const buffer = Buffer.allocUnsafe(ATTACHMENT_CHUNK_BYTES);
-        let offset = 0;
-        while (offset < size) {
-          const want = Math.min(ATTACHMENT_CHUNK_BYTES, size - offset);
-          const { bytesRead } = await handle.read(buffer, 0, want, offset);
-          if (bytesRead <= 0) throw new Error(`unexpected EOF while reading attachment ${att.filename}`);
-          await this.hc.writeFile({
-            on,
-            path: join(chunkDir, `part-${String(parts).padStart(6, "0")}`),
-            data: buffer.subarray(0, bytesRead),
-          });
-          offset += bytesRead;
-          parts += 1;
-        }
-        if (isWindows) {
-          await this.concatChunksWindows(on, chunkDir, remotePath, size, att.checksum);
-        } else {
-          await this.concatChunksPosix(on, chunkDir, remotePath, size, att.checksum);
-        }
-      } finally {
-        await handle.close();
-      }
-      log.info(`已分块分发大附件 ${safeName}（${size} 字节，${parts} 块）到 ${remotePath}`);
-    }
-    return {
+    await this.transferLocalFile(
+      on,
+      sourcePath,
+      remotePath,
+      att.size,
+      att.checksum,
+      join(attachmentDir, ".chunks"),
+      isWindows,
+      join,
+      att.filename,
+    );
+    const entry: ManifestEntry = {
       id: att.id,
       filename: safeName,
       path: `input/${att.id}/${safeName}`,
-      size,
+      size: att.size,
       sha256: att.checksum,
       contentType: att.contentType,
     };
+
+    if (isZipArchiveFile(sourcePath, att.filename, att.contentType)) {
+      const tempDir = mkdtempSync(path.join(this.storage.tmpDir, "extract-"));
+      try {
+        const extraction = await extractZipArchive(sourcePath, tempDir);
+        if (extraction.files.length > 0) {
+          const remoteExtractedDir = join(attachmentDir, "extracted");
+          if (!isPathInside(paths.inputDir, remoteExtractedDir)) {
+            throw new Error(`extracted directory escapes input directory: ${att.filename}`);
+          }
+          for (let index = 0; index < extraction.files.length; index += 1) {
+            const file = extraction.files[index]!;
+            const localFile = path.join(tempDir, ...file.path.split("/"));
+            const segments = file.path.split("/");
+            const remoteFile = join(remoteExtractedDir, ...segments);
+            if (!isPathInside(remoteExtractedDir, remoteFile)) {
+              throw new Error(`extracted file path escapes directory: ${file.path}`);
+            }
+            const remoteParent = join(remoteExtractedDir, ...segments.slice(0, -1));
+            await this.transferLocalFile(
+              on,
+              localFile,
+              remoteFile,
+              file.size,
+              file.sha256,
+              join(remoteParent, `.chunks-extracted-${index}`),
+              isWindows,
+              join,
+              `${att.filename}:${file.path}`,
+            );
+          }
+          entry.extracted = {
+            dir: `input/${att.id}/extracted`,
+            fileCount: extraction.files.length,
+            totalSize: extraction.totalSize,
+            files: extraction.files,
+          };
+          log.info(
+            `已预解压附件 ${safeName} 到 Execution 输入目录（${extraction.files.length} 个文件，${extraction.totalSize} 字节）`,
+          );
+        }
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+    return entry;
   }
 
   private async concatChunksPosix(

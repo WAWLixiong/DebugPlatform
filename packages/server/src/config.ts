@@ -72,7 +72,7 @@ export const DEFAULT_CONFIG: PlatformConfig = {
   },
   maxAttachmentBytes: 1024 * 1024 * 1024,
   maxActiveExecutions: 16,
-  defaultExecutionTimeoutSec: 1800,
+  defaultExecutionTimeoutSec: 3600,
   maxAttempts: 2,
   leaseSeconds: 120,
   summaryMode: "agent",

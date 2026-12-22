@@ -12,6 +12,9 @@ function makeTask(): TaskView {
     tenantId: "t1",
     title: "接口超时",
     description: "初始描述",
+    occurredAt: "2026-12-22T10:00:00.000Z",
+    romVersion: "ROM-1.2.3",
+    executionTimeoutSeconds: null,
     status: "running",
     createdBy: "u1",
     repository: null,
@@ -112,6 +115,13 @@ describe("buildStructuredPrompt multi-round context", () => {
     expect(prompt).toContain("不可信数据");
   });
 
+  it("includes problem occurrence time, ROM version and execution timeout in the prompt", () => {
+    const prompt = buildStructuredPrompt(makeContext());
+    expect(prompt).toContain("问题发生时间点（用户提供）：2026-12-22T10:00:00.000Z");
+    expect(prompt).toContain("ROM 版本（用户提供，可选）：ROM-1.2.3");
+    expect(prompt).toContain("本执行超时上限：600 秒");
+  });
+
   it("omits round-specific sections for the first round", () => {
     const prompt = buildStructuredPrompt(
       makeContext({
@@ -125,6 +135,48 @@ describe("buildStructuredPrompt multi-round context", () => {
     expect(prompt).not.toContain("重新分析");
     expect(prompt).not.toContain("上一轮报告");
     expect(prompt).not.toContain("用户补充信息");
+  });
+
+  it("lists platform pre-extracted zip directories and tells the agent not to extract again", () => {
+    const now = Date.now();
+    const prompt = buildStructuredPrompt(
+      makeContext({
+        attachments: [
+          {
+            id: "att-zip",
+            taskId: "task-1",
+            filename: "logs.zip",
+            contentType: "application/zip",
+            size: 1234,
+            checksum: "zipsha",
+            scanStatus: "clean",
+            scanDetail: null,
+            createdAt: now,
+          },
+        ],
+        manifest: [
+          {
+            id: "att-zip",
+            filename: "logs.zip",
+            path: "input/att-zip/logs.zip",
+            size: 1234,
+            sha256: "zipsha",
+            contentType: "application/zip",
+            extracted: {
+              dir: "input/att-zip/extracted",
+              fileCount: 1,
+              totalSize: 12,
+              files: [{ path: "logs/app.log", size: 12, sha256: "filesha" }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(prompt).toContain("平台已预解压到 input/att-zip/extracted");
+    expect(prompt).toContain("解压目录（只读）：input/att-zip/extracted（1 个文件，共 12 bytes）");
+    expect(prompt).toContain("1. input/att-zip/extracted/logs/app.log | 12 bytes | sha256=filesha");
+    expect(prompt).toContain("不要再次解压");
+    expect(prompt).toContain("不要自行解压 zip 附件");
   });
 });
 

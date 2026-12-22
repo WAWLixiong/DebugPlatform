@@ -57,7 +57,9 @@ export class ObjectStorage {
       for (const entry of readdirSync(this.tmpDir, { withFileTypes: true })) {
         const full = path.join(this.tmpDir, entry.name);
         try {
-          if (entry.isFile() && now - statSync(full).mtimeMs > maxAgeMs) rmSync(full, { force: true });
+          if (now - statSync(full).mtimeMs > maxAgeMs) {
+            rmSync(full, { recursive: true, force: true });
+          }
         } catch {
           // best effort
         }

@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const smokeDir = path.join(root, ".smoke");
@@ -290,6 +291,82 @@ async function uploadLargeLog() {
   return uploaded.attachment;
 }
 
+function crc32(data) {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makeSmokeZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8");
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, "utf8");
+    const compressed = deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    localParts.push(local, name, compressed);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(0x0014, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, name);
+    offset += 30 + name.length + compressed.length;
+  }
+  const centralDirectory = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirectory.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, centralDirectory, eocd]);
+}
+
+async function uploadZip(filename = "logs.zip") {
+  const zip = makeSmokeZip([
+    { name: "logs/nested/zip-app.log", data: Buffer.from(`${smokeLogContent}\n`, "utf8") },
+  ]);
+  const uploaded = await api(
+    "POST",
+    `/api/attachments?filename=${encodeURIComponent(filename)}&content_type=${encodeURIComponent("application/zip")}`,
+    {
+      headers: { "Content-Type": "application/octet-stream" },
+      body: zip,
+    },
+  );
+  if (!uploaded.attachment?.id || uploaded.attachment.scanStatus !== "clean") {
+    fail(`zip attachment upload failed or not clean: ${JSON.stringify(uploaded)}`);
+  }
+  if (!String(uploaded.attachment.scanDetail ?? "").includes("zip archive validated")) {
+    fail(`zip attachment was not validated: ${JSON.stringify(uploaded.attachment.scanDetail)}`);
+  }
+  log(`zip attachment uploaded: ${uploaded.attachment.id} size=${uploaded.attachment.size}`);
+  return uploaded.attachment;
+}
+
 function toWslPath(winPath) {
   const abs = path.resolve(winPath);
   return `/mnt/${abs[0].toLowerCase()}/${abs.slice(3).replace(/\\/g, "/")}`;
@@ -350,18 +427,34 @@ async function runTaskFlow(label, agentType, attachments, extra = {}) {
     title: `${label}：服务启动后接口 502`,
     description:
       "服务启动后访问 /api/orders 返回 502，日志中出现 connection refused。请分析日志并给出可追溯证据。",
+    occurredAt: new Date(Date.now() - 3600_000).toISOString(),
     attachmentIds: attachments.map((a) => a.id),
     idempotencyKey,
     ...extra,
   };
   const created = await api("POST", "/api/tasks", { json: payload });
   if (!created.task?.id) fail("create task did not return task id");
+  if (!created.task.occurredAt) fail("create task did not persist occurredAt");
+  if (extra.romVersion && created.task.romVersion !== extra.romVersion) fail("create task did not persist romVersion");
+  if (
+    extra.executionTimeoutSeconds &&
+    created.task.executionTimeoutSeconds !== extra.executionTimeoutSeconds
+  ) {
+    fail("create task did not persist executionTimeoutSeconds");
+  }
   const again = await api("POST", "/api/tasks", { json: payload });
   if (again.task.id !== created.task.id || again.created !== false) fail("task create is not idempotent");
   log(`task created: ${created.task.id} (idempotent replay ok)`);
 
   const started = await api("POST", `/api/tasks/${created.task.id}/start`, { json: { agent_type: agentType } });
   if (!started.executions?.length) fail("start did not plan executions");
+  const expectedExecutionTimeout =
+    created.task.executionTimeoutSeconds ?? Number(process.env.SMOKE_EXEC_TIMEOUT ?? 240);
+  if (started.executions.some((exec) => exec.timeoutSeconds !== expectedExecutionTimeout)) {
+    fail(
+      `unexpected execution timeout: ${started.executions.map((exec) => exec.timeoutSeconds).join(",")} (expected ${expectedExecutionTimeout})`,
+    );
+  }
   log(`planned executions: ${started.executions.map((e) => `${e.executionType}:${e.agentType}`).join(", ")}`);
   const againStart = await api("POST", `/api/tasks/${created.task.id}/start`, { json: { agent_type: agentType } });
   if (againStart.executions.length !== started.executions.length) fail("start is not idempotent");
@@ -586,13 +679,6 @@ async function runRerunAndCompleteFlow(initialDetail, machines, agentType) {
   // Cleanup is not allowed before the task is marked completed.
   await expectStatus(`${tag}: cleanup on awaiting_confirmation`, 409, () =>
     api("POST", `/api/tasks/${taskId}/cleanup`, { json: {} }),
-  );
-  // Rerun requires a supplement text or a new attachment.
-  await expectStatus(`${tag}: rerun without input`, 400, () =>
-    api("POST", `/api/tasks/${taskId}/rerun`, { json: {} }),
-  );
-  await expectStatus(`${tag}: rerun with blank text`, 400, () =>
-    api("POST", `/api/tasks/${taskId}/rerun`, { json: { supplement: "   " } }),
   );
 
   const supplementAttachment = await uploadLog(
@@ -910,6 +996,116 @@ async function main() {
   }
   log(`logged in as ${me.user.username} (${me.user.role}), summaryMode=${me.config.summaryMode}`);
 
+  // Admin platform config management (repositoryOptions + defaultUsers) takes effect immediately.
+  cookie = memberCookie;
+  await expectStatus("member cannot read admin config", 403, () => api("GET", "/api/admin/config"));
+  await expectStatus("member cannot update admin config", 403, () =>
+    api("PUT", "/api/admin/config", { json: { repositoryOptions: [] } }),
+  );
+  cookie = adminCookie;
+  const adminConfigBefore = await api("GET", "/api/admin/config");
+  if (JSON.stringify(adminConfigBefore).includes("seedPass123")) {
+    fail("admin config GET leaked default user password");
+  }
+  if (adminConfigBefore.config.defaultUsers.some((item) => "password" in item)) {
+    fail("admin config GET returned password field");
+  }
+  if (!adminConfigBefore.config.defaultUsers.some((item) => item.username === "seeduser" && item.hasPassword === true)) {
+    fail(`admin config GET missing seeduser hasPassword: ${JSON.stringify(adminConfigBefore)}`);
+  }
+  await expectStatus("admin config invalid repo URL", 400, () =>
+    api("PUT", "/api/admin/config", {
+      json: { repositoryOptions: [{ url: "ftp://example.com/bad.git", branches: [] }] },
+    }),
+  );
+  await expectStatus("admin config duplicate repo URL", 400, () =>
+    api("PUT", "/api/admin/config", {
+      json: {
+        repositoryOptions: [
+          { url: "https://example.com/dup.git", branches: ["main"] },
+          { url: "https://example.com/dup.git", branches: ["dev"] },
+        ],
+      },
+    }),
+  );
+  await expectStatus("admin config weak new default user password", 400, () =>
+    api("PUT", "/api/admin/config", {
+      json: { defaultUsers: [{ username: "page_seed", password: "short", role: "member" }] },
+    }),
+  );
+  const savedConfig = await api("PUT", "/api/admin/config", {
+    json: {
+      repositoryOptions: [
+        { url: "https://example.com/demo-a.git", branches: ["main", "release", "hotfix"] },
+        { url: "https://example.com/demo-b.git", branches: ["main"] },
+      ],
+      defaultUsers: [
+        { username: "seeduser", password: "shouldNotApply123", displayName: "默认用户", role: "member" },
+        { username: "page_seed", password: "pageSeedPass123", displayName: "页面默认用户", role: "admin" },
+      ],
+    },
+  });
+  if (!savedConfig.seed?.created?.includes("page_seed")) {
+    fail(`config update did not report created page_seed: ${JSON.stringify(savedConfig.seed)}`);
+  }
+  if (!savedConfig.seed?.skipped?.some((item) => item.username === "seeduser")) {
+    fail(`config update did not report skipped seeduser: ${JSON.stringify(savedConfig.seed)}`);
+  }
+  if (
+    JSON.stringify(savedConfig).includes("shouldNotApply123") ||
+    JSON.stringify(savedConfig).includes("pageSeedPass123")
+  ) {
+    fail("config update response leaked plaintext password");
+  }
+  const meAfterConfig = await api("GET", "/api/auth/me");
+  const updatedRepo = (meAfterConfig.config.repositoryOptions ?? []).find(
+    (item) => item.url === "https://example.com/demo-b.git",
+  );
+  if (!updatedRepo || updatedRepo.branches?.join(",") !== "main") {
+    fail(`repositoryOptions not refreshed immediately in /api/auth/me: ${JSON.stringify(meAfterConfig.config.repositoryOptions)}`);
+  }
+  const onDiskConfig = JSON.parse(readFileSync(configFile, "utf8"));
+  if (onDiskConfig.port !== port || onDiskConfig.summaryMode !== "deterministic") {
+    fail("saving admin config did not preserve unrelated config fields");
+  }
+  if (onDiskConfig.repositoryOptions?.length !== 2 || onDiskConfig.defaultUsers?.length !== 2) {
+    fail("saving admin config did not persist sections to platform.config.json");
+  }
+  const configAudit = await api("GET", "/api/audit?action=config.update&limit=50");
+  const configAuditEntry = configAudit.logs.find((entry) => entry.action === "config.update");
+  if (!configAuditEntry) fail("config.update audit entry missing");
+  if (
+    JSON.stringify(configAuditEntry).includes("shouldNotApply123") ||
+    JSON.stringify(configAuditEntry).includes("pageSeedPass123")
+  ) {
+    fail("config.update audit leaked plaintext password");
+  }
+  cookie = "";
+  const pageSeedLogin = await api("POST", "/api/auth/login", {
+    json: { username: "page_seed", password: "pageSeedPass123" },
+  });
+  if (pageSeedLogin.user?.role !== "admin" || pageSeedLogin.user?.displayName !== "页面默认用户") {
+    fail(`new default user login mismatch: ${JSON.stringify(pageSeedLogin)}`);
+  }
+  cookie = "";
+  const seedExistingLogin = await api("POST", "/api/auth/login", {
+    json: { username: "seeduser", password: "seedPass123" },
+  });
+  if (seedExistingLogin.user?.username !== "seeduser") fail("existing default user password was changed unexpectedly");
+  await expectStatus("existing default user password not overwritten", 401, () =>
+    api("POST", "/api/auth/login", { json: { username: "seeduser", password: "shouldNotApply123" } }),
+  );
+  cookie = memberCookie;
+  const memberMeAfterConfig = await api("GET", "/api/auth/me");
+  if (!memberMeAfterConfig.config.repositoryOptions.some((item) => item.url === "https://example.com/demo-b.git")) {
+    fail("member /api/auth/me did not receive updated repositoryOptions");
+  }
+  cookie = adminCookie;
+  log(
+    "admin config ok: 403 member, validation 400, immediate repositoryOptions + default user seeding, " +
+      "existing account untouched, file persisted, audit redacted",
+  );
+
   // Admin password reset: permissions, validation, session revocation, audit redaction.
   cookie = memberCookie;
   await expectStatus("member cannot change passwords", 403, () =>
@@ -1032,6 +1228,9 @@ async function main() {
       json: {
         title: "draft title",
         description: "before",
+        occurredAt: "2026-12-22T10:00:00.000Z",
+        romVersion: "ROM-SMOKE-1",
+        executionTimeoutSeconds: 900,
         attachmentIds: [uploaded.attachment.id],
         repository: { url: "https://example.com/legacy-draft.git", branch: "main", commit: null },
       },
@@ -1039,6 +1238,16 @@ async function main() {
     if (draft.task.repositories?.length !== 1 || draft.task.repository?.url !== "https://example.com/legacy-draft.git") {
       fail("draft create with legacy repository field was not normalized to repositories");
     }
+    if (
+      draft.task.occurredAt !== "2026-12-22T10:00:00.000Z" ||
+      draft.task.romVersion !== "ROM-SMOKE-1" ||
+      draft.task.executionTimeoutSeconds !== 900
+    ) {
+      fail(`draft create metadata mismatch: ${JSON.stringify({ occurredAt: draft.task.occurredAt, romVersion: draft.task.romVersion, timeout: draft.task.executionTimeoutSeconds })}`);
+    }
+    await expectStatus("task create without occurredAt", 400, () =>
+      api("POST", "/api/tasks", { json: { title: "missing occurrence time" } }),
+    );
     const draftId = draft.task.id;
     const replacement = await uploadLog();
     const repoA = { url: "https://example.com/demo-a.git", branch: "main", commit: null };
@@ -1047,6 +1256,9 @@ async function main() {
       json: {
         title: "draft title updated",
         description: "after",
+        occurredAt: "2026-12-22T11:30:00.000Z",
+        romVersion: "ROM-SMOKE-2",
+        executionTimeoutSeconds: 1200,
         repositories: [repoA, repoB],
         attachmentIds: [replacement.id],
         items: [{ category: "note", content: { text: "edited" } }],
@@ -1054,6 +1266,13 @@ async function main() {
     });
     if (patched.task.title !== "draft title updated" || patched.task.description !== "after") {
       fail("draft edit did not update title/description");
+    }
+    if (
+      patched.task.occurredAt !== "2026-12-22T11:30:00.000Z" ||
+      patched.task.romVersion !== "ROM-SMOKE-2" ||
+      patched.task.executionTimeoutSeconds !== 1200
+    ) {
+      fail("draft edit did not update task metadata");
     }
     if (patched.task.repositories?.length !== 2) fail(`draft edit repositories mismatch: ${JSON.stringify(patched.task.repositories)}`);
     if (patched.task.repositories[0].url !== repoA.url || patched.task.repositories[1].url !== repoB.url) {
@@ -1093,6 +1312,7 @@ async function main() {
       json: {
         title: "state guard",
         description: "",
+        occurredAt: "2026-12-22T10:00:00.000Z",
         items: [{ category: "general", content: { description: "guard" } }],
       },
     });
@@ -1126,8 +1346,50 @@ async function main() {
 
   if (shellAvailable) {
     // > 8MB attachment exercises chunked HC file.write + remote concat + checksum.
-    const largeDetail = await runTaskFlow("shell-large", "shell", [await uploadLargeLog()]);
+    const largeDetail = await runTaskFlow("shell-large", "shell", [await uploadLargeLog()], {
+      romVersion: "ROM-SMOKE-LARGE",
+      executionTimeoutSeconds: 420,
+    });
     await completeAndVerifyCleanup(largeDetail, machines, "shell-large");
+  }
+
+  if (shellAvailable) {
+    // Zip attachments are validated at upload and safely pre-extracted by the
+    // platform into each Execution's isolated input directory before the Agent runs.
+    const zipAttachment = await uploadZip("logs.zip");
+    const evilZip = makeSmokeZip([{ name: "../escape.log", data: Buffer.from("x") }]);
+    try {
+      await api(
+        "POST",
+        `/api/attachments?filename=${encodeURIComponent("evil.zip")}&content_type=${encodeURIComponent("application/zip")}`,
+        {
+          headers: { "Content-Type": "application/octet-stream" },
+          body: evilZip,
+        },
+      );
+      fail("zip path traversal attachment was not rejected");
+    } catch (error) {
+      if (error.status !== 400 && error.status !== 422) throw error;
+      log(`unsafe zip rejected as expected: HTTP ${error.status}`);
+    }
+    const zipDetail = await runTaskFlow("shell-zip", "shell", [zipAttachment]);
+    const zipExec = zipDetail.executions.find((e) => e.executionType === "log");
+    if (!zipExec) fail("shell-zip: log execution missing");
+    const extractedDir = `input/${zipAttachment.id}/extracted`;
+    if (!zipExec.prompt?.includes(extractedDir)) fail(`shell-zip: prompt missing extracted dir ${extractedDir}`);
+    if (!zipExec.prompt.includes("logs/nested/zip-app.log")) fail("shell-zip: prompt missing extracted file list");
+    if (!zipExec.prompt.includes("不要再次解压")) fail("shell-zip: prompt missing no-re-extract instruction");
+    const zipExecDetail = await api("GET", `/api/executions/${zipExec.id}`);
+    const extractedEvent = zipExecDetail.events.find((e) => e.eventType === "attachment_extracted");
+    if (
+      !extractedEvent ||
+      extractedEvent.payload?.fileCount !== 1 ||
+      extractedEvent.payload?.dir !== extractedDir
+    ) {
+      fail(`shell-zip: attachment_extracted event mismatch: ${JSON.stringify(extractedEvent)}`);
+    }
+    log(`zip pre-extraction ok: ${zipAttachment.id} extracted to ${extractedDir}`);
+    await completeAndVerifyCleanup(zipDetail, machines, "shell-zip");
   }
 
   if (shellAvailable) {

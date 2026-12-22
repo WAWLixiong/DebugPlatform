@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, AutoComplete, Button, Form, Input, Space, Spin, Upload, App as AntApp } from "antd";
+import { Alert, AutoComplete, Button, Form, Input, InputNumber, Select, Space, Spin, Upload, App as AntApp } from "antd";
 import { DeleteOutlined, InboxOutlined, PlusOutlined, RocketOutlined, SaveOutlined } from "@ant-design/icons";
 import type { UploadFile } from "antd";
 import { getTaskRepositories, type AttachmentView } from "@platform/shared";
@@ -10,6 +10,9 @@ import type { PageProps } from "./App";
 interface TaskFormValues {
   title: string;
   description?: string;
+  occurredAt: string;
+  romVersion?: string;
+  executionTimeoutMinutes?: number | null;
 }
 
 interface RepoRow {
@@ -23,6 +26,21 @@ const EMPTY_REPO_ROW: RepoRow = { url: "", branch: "", commit: "" };
 function newIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function toLocalDateTimeInput(iso: string | null): string | undefined {
+  if (!iso) return undefined;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function parseLocalDateTime(value: string): Date | null {
+  const text = value.trim();
+  if (!text) return null;
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) {
@@ -42,6 +60,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
   const [repoRows, setRepoRows] = useState<RepoRow[]>([{ ...EMPTY_REPO_ROW }]);
 
   const maxBytes = me.config.maxAttachmentBytes;
+  const defaultTimeoutMinutes = Math.max(1, Math.round(me.config.defaultExecutionTimeoutSec / 60));
   const repositoryOptions = me.config.repositoryOptions ?? [];
   const isCancelledEdit = isEdit && editingStatus === "cancelled";
 
@@ -63,6 +82,12 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
         form.setFieldsValue({
           title: task.title,
           description: task.description,
+          occurredAt: toLocalDateTimeInput(task.occurredAt) ?? "",
+          romVersion: task.romVersion ?? "",
+          executionTimeoutMinutes:
+            task.executionTimeoutSeconds !== null && task.executionTimeoutSeconds !== undefined
+              ? task.executionTimeoutSeconds / 60
+              : null,
         });
         const repos = getTaskRepositories(task);
         setRepoRows(
@@ -152,9 +177,23 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
       }
       repositories.push({ url, branch: branch || null, commit: commit || null });
     }
+    const occurredAtDate = parseLocalDateTime(values.occurredAt ?? "");
+    if (!occurredAtDate) {
+      const text = "请选择问题发生时间点";
+      setError(text);
+      message.error(text);
+      return;
+    }
+    const timeoutMinutes =
+      values.executionTimeoutMinutes === null || values.executionTimeoutMinutes === undefined
+        ? null
+        : values.executionTimeoutMinutes;
     const body: Record<string, unknown> = {
       title: values.title.trim(),
       description: values.description?.trim() ?? "",
+      occurredAt: occurredAtDate.toISOString(),
+      romVersion: values.romVersion?.trim() ? values.romVersion.trim() : null,
+      executionTimeoutSeconds: timeoutMinutes === null ? null : Math.round(timeoutMinutes * 60),
       attachmentIds: attachments.map((item) => item.id),
       repositories,
       ...(isEdit ? {} : { idempotencyKey }),
@@ -266,6 +305,52 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
           <Input placeholder="例如：服务启动后接口 502，日志出现 connection refused" maxLength={200} showCount />
         </Form.Item>
 
+        <Form.Item
+          name="occurredAt"
+          label="问题发生时间点"
+          rules={[{ required: true, message: "请选择问题发生时间点" }]}
+          extra="必填，用于对齐日志时间线、定位问题首次发生或复现的时间点"
+        >
+          <Input type="datetime-local" style={{ maxWidth: 320 }} />
+        </Form.Item>
+
+        <Form.Item
+          name="romVersion"
+          label="ROM 版本（可选）"
+          rules={[{ max: 120, message: "ROM 版本最多 120 个字符" }]}
+        >
+          <Input placeholder="例如：HarmonyOS 5.0.0.120 / 设备构建号" maxLength={120} style={{ maxWidth: 480 }} />
+        </Form.Item>
+
+        <Form.Item
+          name="executionTimeoutMinutes"
+          label="运行执行时长（可选）"
+          extra={`每个分析 Execution 的超时上限；留空使用平台默认值（${defaultTimeoutMinutes} 分钟 / ${Math.round(me.config.defaultExecutionTimeoutSec)} 秒）`}
+          rules={[
+            {
+              validator: (_, value) => {
+                if (value === null || value === undefined || value === "") return Promise.resolve();
+                if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) {
+                  return Promise.reject(new Error("运行执行时长必须是整数分钟"));
+                }
+                if (value < 1 || value > 1440) {
+                  return Promise.reject(new Error("运行执行时长需在 1 到 1440 分钟之间"));
+                }
+                return Promise.resolve();
+              },
+            },
+          ]}
+        >
+          <InputNumber
+            min={1}
+            max={1440}
+            precision={0}
+            placeholder={`留空默认 ${defaultTimeoutMinutes} 分钟`}
+            addonAfter="分钟"
+            style={{ width: 260 }}
+          />
+        </Form.Item>
+
         <Form.Item name="description" label="问题描述 / 日志摘要">
           <Input.TextArea
             rows={7}
@@ -280,6 +365,55 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
 
         <Form.Item label={`代码仓库（可选，可添加多个，当前 ${repoRows.filter((row) => row.url.trim()).length} 个）`}>
           <Space direction="vertical" style={{ width: "100%" }} size={8}>
+            {repositoryOptions.length > 0 ? (
+              <Space wrap size={8} style={{ width: "100%" }}>
+                <span className="muted" style={{ fontSize: 13 }}>
+                  从平台已配置仓库选择（共 {repositoryOptions.length} 个）：
+                </span>
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder="选择仓库快速填入"
+                  style={{ minWidth: 360, flex: "1 1 360px" }}
+                  value={null}
+                  options={repositoryOptions.map((option) => ({
+                    value: option.url,
+                    label: option.url,
+                  }))}
+                  onChange={(url: string) => {
+                    setRepoRows((prev) => {
+                      const emptyIndex = prev.findIndex(
+                        (row) => !row.url.trim() && !row.branch.trim() && !row.commit.trim(),
+                      );
+                      if (emptyIndex >= 0) {
+                        return prev.map((row, i) => (i === emptyIndex ? { ...row, url } : row));
+                      }
+                      if (prev.some((row) => row.url.trim() === url)) return prev;
+                      if (prev.length >= 10) return prev;
+                      return [...prev, { ...EMPTY_REPO_ROW, url }];
+                    });
+                  }}
+                />
+              </Space>
+            ) : (
+              <Alert
+                type="info"
+                showIcon
+                message="尚未配置仓库候选项，可直接手动填写任意 Git 地址"
+                description={
+                  me.user.role === "admin"
+                    ? "可在左侧「仓库与用户配置」的“仓库管理”中添加常用仓库与分支，保存后此处会立即出现下拉选项。"
+                    : "如需从预设仓库列表中选择，请联系管理员在「仓库与用户配置」中添加仓库。"
+                }
+                action={
+                  me.user.role === "admin" ? (
+                    <Button size="small" onClick={() => navigate("/config")}>
+                      去配置仓库
+                    </Button>
+                  ) : undefined
+                }
+              />
+            )}
             {repoRows.map((row, index) => {
               const matchedOption = repositoryOptions.find((option) => option.url === row.url.trim());
               const branchOptions = (matchedOption?.branches ?? []).map((branch) => ({ value: branch }));
@@ -336,7 +470,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
             </Button>
           </Space>
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            仓库地址和分支可从平台配置的选项中选择，也可自行填写；提供仓库后会额外规划代码分析与验证执行；每个 Execution 会逐个克隆全部仓库到独立目录，需要目标机器具备 git 能力（最多 10 个仓库）。
+            仓库地址和分支可从平台“仓库与用户配置”的仓库管理中预先配置并在此选择，也可自行填写；提供仓库后会额外规划代码分析与验证执行；每个 Execution 会逐个克隆全部仓库到独立目录，需要目标机器具备 git 能力（最多 10 个仓库）。
           </div>
         </Form.Item>
 
@@ -375,7 +509,7 @@ export function TaskCreatePage({ me, taskId }: PageProps & { taskId?: string }) 
               {uploading ? "正在上传，请稍候..." : "点击或拖拽文件到此处上传"}
             </p>
             <p className="ant-upload-hint">
-              上传采用原始二进制流与内容寻址存储；可执行文件与含路径穿越的压缩包会被安全扫描拒绝；压缩包不会自动解压，将原样提供给 Agent
+              上传采用原始二进制流与内容寻址存储；可执行文件与含路径穿越的压缩包会被安全扫描拒绝；zip 压缩包会在运行 Agent 前由平台安全解压到各 Execution 独立目录（原始 zip 保留备查）
             </p>
           </Upload.Dragger>
         </Form.Item>

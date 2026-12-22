@@ -23,6 +23,33 @@ export interface RepositoryOption {
   branches: string[];
 }
 
+export interface AdminDefaultUser {
+  username: string;
+  displayName?: string;
+  role: "admin" | "member";
+  hasPassword: boolean;
+}
+
+export interface AdminConfig {
+  repositoryOptions: RepositoryOption[];
+  defaultUsers: AdminDefaultUser[];
+}
+
+export interface DefaultUserSaveInput {
+  username: string;
+  password?: string;
+  displayName?: string;
+  role: "admin" | "member";
+}
+
+export interface AdminConfigSaveResult {
+  config: AdminConfig;
+  seed: {
+    created: string[];
+    skipped: Array<{ username: string; reason: string }>;
+  };
+}
+
 export interface PublicConfig {
   version: string;
   allowRegistration: boolean;
@@ -31,6 +58,7 @@ export interface PublicConfig {
   repositoryOptions: RepositoryOption[];
   maxAttachmentBytes: number;
   maxTaskExecutionCount: number;
+  defaultExecutionTimeoutSec: number;
   summaryMode: "agent" | "deterministic";
   hcExpectedVersion: string;
   leaseSeconds: number;
@@ -276,6 +304,12 @@ export const userApi = {
   create: (body: Record<string, unknown>) => api<{ user: UserView }>("/api/users", { body }),
   update: (id: string, body: Record<string, unknown>) =>
     api<{ user: UserView }>(`/api/users/${encodeURIComponent(id)}`, { method: "PATCH", body }),
+};
+
+export const adminConfigApi = {
+  get: () => api<{ config: AdminConfig }>("/api/admin/config"),
+  update: (body: { repositoryOptions: RepositoryOption[]; defaultUsers: DefaultUserSaveInput[] }) =>
+    api<AdminConfigSaveResult>("/api/admin/config", { method: "PUT", body }),
 };
 
 export const auditApi = {

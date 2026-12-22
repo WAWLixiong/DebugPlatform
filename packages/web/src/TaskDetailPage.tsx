@@ -941,6 +941,29 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
       detail?.task.status === "cancelled" ? "任务已重新启动" : "任务已启动",
     );
 
+  const rerunWithoutSupplement = () => {
+    modal.confirm({
+      title: "无需补充信息，直接重新运行？",
+      content:
+        "将不添加新的补充说明或附件，基于当前任务内容、附件与上一轮使用的 Agent 创建新一轮分析；历史执行与报告会保留。适用于环境问题导致的执行失败。",
+      okText: "重新运行",
+      cancelText: "返回",
+      onOk: async () => {
+        setBusy("rerun-direct");
+        try {
+          const result = await taskApi.rerun(taskId, {});
+          setDetail(result);
+          setReportRound(null);
+          message.success(`已开始第 ${result.task.currentRound} 轮分析`);
+        } catch (err) {
+          message.error(errorText(err));
+        } finally {
+          setBusy(null);
+        }
+      },
+    });
+  };
+
   const cancelTask = () => {
     modal.confirm({
       title: "取消任务？",
@@ -1060,14 +1083,11 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
 
   const submitRerun = async () => {
     const text = rerunText.trim();
-    if (!text && rerunAttachments.length === 0) {
-      message.warning("请填写补充说明或上传新的附件后再重新运行");
-      return;
-    }
+    const hasSupplement = Boolean(text) || rerunAttachments.length > 0;
     setRerunSubmitting(true);
     try {
       const result = await taskApi.rerun(taskId, {
-        supplement: text,
+        ...(text ? { supplement: text } : {}),
         attachment_ids: rerunAttachments.map((item) => item.id),
         ...(rerunAgent ? { agent_type: rerunAgent } : {}),
       });
@@ -1081,7 +1101,11 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
       setRerunUploading(false);
       setDetail(result);
       setReportRound(null);
-      message.success(`已提交补充信息并开始第 ${result.task.currentRound} 轮分析`);
+      message.success(
+        hasSupplement
+          ? `已提交补充信息并开始第 ${result.task.currentRound} 轮分析`
+          : `已开始第 ${result.task.currentRound} 轮分析`,
+      );
     } catch (err) {
       message.error(errorText(err));
     } finally {
@@ -1392,6 +1416,16 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
                 补充信息并重新运行
               </Button>
             ) : null}
+            {task.status === "failed" && isOwnerOrAdmin ? (
+              <Button
+                type="primary"
+                icon={<SyncOutlined />}
+                loading={busy === "rerun-direct"}
+                onClick={rerunWithoutSupplement}
+              >
+                无需补充，重新运行
+              </Button>
+            ) : null}
             {task.status === "awaiting_confirmation" && isOwnerOrAdmin ? (
               <Button
                 type="primary"
@@ -1421,6 +1455,15 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
             style={{ marginBottom: 10 }}
             message="任务已取消"
             description="执行已停止，已产生的历史执行与报告会保留。可点击「编辑任务」修改内容，或直接点击「重新启动」；重新启动会保留历史轮次并启动新一轮分析（从未启动过的任务仍为第 1 轮）。"
+          />
+        ) : null}
+        {task.status === "failed" ? (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message="任务执行失败"
+            description="如果是环境问题导致失败且无需补充信息，可点击「无需补充，重新运行」直接创建新一轮分析；如需提供新线索或附件，请点击「补充信息并重新运行」。历史执行与报告会保留。"
           />
         ) : null}
         {task.status === "awaiting_confirmation" ? (
@@ -1473,6 +1516,15 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
           </Descriptions.Item>
           <Descriptions.Item label="创建人">{task.createdByName || task.createdBy}</Descriptions.Item>
           <Descriptions.Item label="创建时间">{formatTs(task.createdAt)}</Descriptions.Item>
+          <Descriptions.Item label="问题发生时间点">
+            {task.occurredAt ? formatTs(Date.parse(task.occurredAt)) : "-"}
+          </Descriptions.Item>
+          <Descriptions.Item label="ROM 版本">{task.romVersion || "-"}</Descriptions.Item>
+          <Descriptions.Item label="运行执行时长">
+            {task.executionTimeoutSeconds !== null && task.executionTimeoutSeconds !== undefined
+              ? `${task.executionTimeoutSeconds} 秒（${Math.round((task.executionTimeoutSeconds / 60) * 100) / 100} 分钟）`
+              : `平台默认（${Math.round(me.config.defaultExecutionTimeoutSec / 60)} 分钟）`}
+          </Descriptions.Item>
           <Descriptions.Item label="开始 / 结束">
             {formatTs(task.startedAt)} / {formatTs(task.finishedAt)}
           </Descriptions.Item>
@@ -1837,7 +1889,7 @@ export function TaskDetailPage({ me, taskId }: TaskDetailPageProps) {
           showIcon
           style={{ marginBottom: 14 }}
           message={`当前为第 ${task.currentRound ?? 1} 轮；提交后将创建第 ${(task.currentRound ?? 1) + 1} 轮分析，旧轮次报告与执行历史会保留。`}
-          description="请描述对上一轮报告不满意的地方、新的线索或希望重点核查的方向；也可以上传新的日志、截图等附件。至少需要填写补充说明或上传一个新附件。"
+          description="可填写补充说明或上传新的日志、截图等附件；如果只是环境问题导致失败且无需补充，也可直接留空提交，按当前任务内容重新运行。"
         />
         <div style={{ marginBottom: 14 }}>
           <div style={{ fontWeight: 600, marginBottom: 6 }}>补充说明</div>

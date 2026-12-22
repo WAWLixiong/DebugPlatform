@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Layout, Menu, Space, Spin, Tag, Typography, App as AntApp } from "antd";
 import {
   AuditOutlined,
+  ControlOutlined,
   DesktopOutlined,
   FileSearchOutlined,
   LockOutlined,
@@ -19,6 +20,7 @@ import { MachinesPage } from "./MachinesPage";
 import { OpsPage } from "./OpsPage";
 import { AuditPage } from "./AuditPage";
 import { UsersPage } from "./UsersPage";
+import { ConfigPage } from "./ConfigPage";
 import { ChangePasswordModal } from "./ChangePasswordModal";
 
 const { Sider, Header, Content } = Layout;
@@ -75,6 +77,7 @@ export function App() {
     if (path.startsWith("/tasks")) return "tasks";
     if (path.startsWith("/machines")) return "machines";
     if (path.startsWith("/ops")) return "ops";
+    if (path.startsWith("/config")) return "config";
     if (path.startsWith("/users")) return "users";
     if (path.startsWith("/audit")) return "audit";
     return "tasks";
@@ -107,6 +110,7 @@ export function App() {
     { key: "machines", icon: <DesktopOutlined />, label: "机器" },
     ...(isAdmin
       ? [
+          { key: "config", icon: <ControlOutlined />, label: "仓库与用户配置" },
           { key: "ops", icon: <SettingOutlined />, label: "运维监控" },
           { key: "users", icon: <TeamOutlined />, label: "用户管理" },
           { key: "audit", icon: <AuditOutlined />, label: "审计日志" },
@@ -128,6 +132,8 @@ export function App() {
     page = <TaskListPage me={me} refreshMe={refreshMe} />;
   } else if (path === "/machines") {
     page = <MachinesPage me={me} refreshMe={refreshMe} />;
+  } else if (path === "/config") {
+    page = isAdmin ? <ConfigPage me={me} refreshMe={refreshMe} /> : <AdminOnly>{null}</AdminOnly>;
   } else if (path === "/ops") {
     page = isAdmin ? <OpsPage me={me} refreshMe={refreshMe} /> : <AdminOnly>{null}</AdminOnly>;
   } else if (path === "/users") {
@@ -187,11 +193,13 @@ export function App() {
                       : "任务列表"
                 : selectedKey === "machines"
                   ? "机器与能力"
-                  : selectedKey === "ops"
-                    ? "运维监控"
-                    : selectedKey === "users"
-                      ? "用户管理"
-                      : "审计日志"}
+                  : selectedKey === "config"
+                    ? "仓库与用户配置"
+                    : selectedKey === "ops"
+                      ? "运维监控"
+                      : selectedKey === "users"
+                        ? "用户管理"
+                        : "审计日志"}
             </Typography.Text>
           </Space>
           <Space size={10}>

@@ -18,6 +18,9 @@ function makeTask(
     tenantId: "default",
     title: "502 error",
     description: "desc",
+    occurredAt: "2026-12-22T10:00:00.000Z",
+    romVersion: null,
+    executionTimeoutSeconds: null,
     status: "draft",
     createdBy: "user-1",
     repository: repos[0] ?? null,
@@ -103,7 +106,21 @@ describe("planExecutions", () => {
     const code = plans.find((p) => p.executionType === "code")!;
     expect(code.requirements.needsRepository).toBe(true);
     expect(code.requirements.capabilities).toEqual({ git: true });
-    expect(code.timeoutSeconds).toBeGreaterThanOrEqual(1800);
+    expect(code.timeoutSeconds).toBe(DEFAULT_CONFIG.defaultExecutionTimeoutSec);
+    expect(DEFAULT_CONFIG.defaultExecutionTimeoutSec).toBe(3600);
+    expect(plans.every((p) => p.timeoutSeconds === 3600)).toBe(true);
+  });
+
+  it("uses the per-task execution timeout override for every analysis execution", () => {
+    const task = { ...makeTask({ url: "https://example.com/repo.git", branch: "main", commit: null }), executionTimeoutSeconds: 900 };
+    const plans = planExecutions({
+      task,
+      items: [],
+      attachments: [attachment("a1", "app.log", "text/plain")],
+      config: makeConfig({ defaultExecutionTimeoutSec: 3600 }),
+    });
+    expect(plans.map((p) => p.executionType)).toEqual(["log", "code", "validation"]);
+    expect(plans.every((p) => p.timeoutSeconds === 900)).toBe(true);
   });
 
   it("plans code + validation when multiple repositories are provided", () => {

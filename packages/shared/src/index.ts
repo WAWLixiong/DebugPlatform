@@ -243,6 +243,12 @@ export interface TaskView {
   tenantId: string;
   title: string;
   description: string;
+  /** Problem occurrence time (ISO 8601). Required for newly created tasks. */
+  occurredAt: string | null;
+  /** Optional ROM/build version where the problem occurred. */
+  romVersion: string | null;
+  /** Optional per-task execution timeout override in seconds; null uses platform default. */
+  executionTimeoutSeconds: number | null;
   status: TaskStatus;
   createdBy: string;
   createdByName?: string;

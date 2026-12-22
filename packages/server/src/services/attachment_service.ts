@@ -8,6 +8,7 @@ import { canAccessTask, type RequestActor } from "../auth.ts";
 import type { PlatformStore } from "../store.ts";
 import type { ObjectStorage } from "../storage.ts";
 import { createStreamScanner } from "../scanner.ts";
+import { isZipArchiveFile, validateZipArchive } from "../archive.ts";
 import { errorMessage, HttpError, sanitizeFilename, uuid } from "../util.ts";
 import type { AuthService } from "../auth.ts";
 
@@ -93,6 +94,24 @@ export class AttachmentService {
         });
         throw new HttpError(400, `附件被安全扫描拒绝：${scan.detail.join("; ")}`);
       }
+      const scanDetail = [...scan.detail];
+      if (isZipArchiveFile(tempPath, filename, contentType)) {
+        try {
+          const info = await validateZipArchive(tempPath, { verifyContents: true });
+          scanDetail.push(
+            `zip archive validated (${info.entryCount} entries, ${info.fileCount} files, ${info.totalUncompressedBytes} bytes uncompressed)`,
+          );
+        } catch (error) {
+          const reason = errorMessage(error);
+          this.auth.audit(actor, "attachment.rejected", "attachment", null, {
+            filename,
+            contentType,
+            size,
+            detail: [reason],
+          });
+          throw new HttpError(400, `附件被安全扫描拒绝：${reason}`);
+        }
+      }
       const checksum = hash.digest("hex");
       const stored = this.storage.putFileContentAddressed(tempPath, checksum, "attachments");
       const id = uuid();
@@ -106,7 +125,7 @@ export class AttachmentService {
         size: stored.size,
         checksum,
         scanStatus: scan.status,
-        scanDetail: scan.detail.length > 0 ? scan.detail.join("; ") : null,
+        scanDetail: scanDetail.length > 0 ? scanDetail.join("; ") : null,
         createdAt: Date.now(),
       });
       this.auth.audit(actor, "attachment.upload", "attachment", id, {

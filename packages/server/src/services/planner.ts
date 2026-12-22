@@ -90,6 +90,10 @@ export function planExecutions(input: PlanInput): PlannedExecution[] {
   const images = cleanAttachments.filter((att) => isImageAttachment(att));
   const nonImages = cleanAttachments.filter((att) => !isImageAttachment(att));
   const hasRepo = getTaskRepositories(task).length > 0;
+  const executionTimeout =
+    typeof task.executionTimeoutSeconds === "number" && task.executionTimeoutSeconds > 0
+      ? task.executionTimeoutSeconds
+      : config.defaultExecutionTimeoutSec;
 
   const plans: PlannedExecution[] = [];
   const baseReq = (extra: Record<string, unknown> = {}) => ({
@@ -107,7 +111,7 @@ export function planExecutions(input: PlanInput): PlannedExecution[] {
         needsRepository: false,
         description: "日志与问题描述分析",
       }),
-      timeoutSeconds: config.defaultExecutionTimeoutSec,
+      timeoutSeconds: executionTimeout,
       outputSchema: null,
     });
   }
@@ -120,7 +124,7 @@ export function planExecutions(input: PlanInput): PlannedExecution[] {
         needsRepository: false,
         description: "图片/UI 分析",
       }),
-      timeoutSeconds: config.defaultExecutionTimeoutSec,
+      timeoutSeconds: executionTimeout,
       outputSchema: null,
     });
   }
@@ -134,7 +138,7 @@ export function planExecutions(input: PlanInput): PlannedExecution[] {
         capabilities: { git: true },
         description: "代码调用链分析",
       }),
-      timeoutSeconds: Math.max(config.defaultExecutionTimeoutSec, 1800),
+      timeoutSeconds: executionTimeout,
       outputSchema: null,
     });
   }
@@ -148,7 +152,7 @@ export function planExecutions(input: PlanInput): PlannedExecution[] {
         capabilities: { git: true },
         description: "交叉验证与证据核对",
       }),
-      timeoutSeconds: Math.max(config.defaultExecutionTimeoutSec, 1800),
+      timeoutSeconds: executionTimeout,
       outputSchema: null,
     });
   }

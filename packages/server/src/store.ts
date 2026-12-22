@@ -174,6 +174,9 @@ function mapTask(row: Row): TaskView {
     tenantId: s(row.tenant_id),
     title: s(row.title),
     description: s(row.description),
+    occurredAt: typeof row.occurred_at === "string" && row.occurred_at ? row.occurred_at : null,
+    romVersion: typeof row.rom_version === "string" && row.rom_version ? row.rom_version : null,
+    executionTimeoutSeconds: ns(row.execution_timeout_seconds),
     status: s(row.status) as TaskStatus,
     createdBy: s(row.created_by),
     createdByName: typeof row.created_by_name === "string" ? row.created_by_name : undefined,
@@ -373,6 +376,9 @@ export class PlatformStore {
         tenant_id TEXT NOT NULL,
         title TEXT NOT NULL,
         description TEXT NOT NULL,
+        occurred_at TEXT,
+        rom_version TEXT,
+        execution_timeout_seconds INTEGER,
         status TEXT NOT NULL,
         created_by TEXT NOT NULL,
         repository_json TEXT,
@@ -436,7 +442,7 @@ export class PlatformStore {
         prompt TEXT,
         requirements_json TEXT NOT NULL DEFAULT '{}',
         output_schema_json TEXT,
-        timeout_seconds INTEGER NOT NULL DEFAULT 1800,
+        timeout_seconds INTEGER NOT NULL DEFAULT 3600,
         started_at INTEGER,
         finished_at INTEGER,
         exit_code INTEGER,
@@ -552,6 +558,9 @@ export class PlatformStore {
     ensureColumn("tasks", "confirmed_by", "TEXT");
     ensureColumn("tasks", "cleanup_json", "TEXT");
     ensureColumn("tasks", "telemetry_json", "TEXT");
+    ensureColumn("tasks", "occurred_at", "TEXT");
+    ensureColumn("tasks", "rom_version", "TEXT");
+    ensureColumn("tasks", "execution_timeout_seconds", "INTEGER");
     ensureColumn("executions", "round", "INTEGER NOT NULL DEFAULT 1");
     ensureColumn("reports", "round", "INTEGER NOT NULL DEFAULT 1");
 
@@ -726,6 +735,9 @@ export class PlatformStore {
     tenantId: string;
     title: string;
     description: string;
+    occurredAt?: string | null;
+    romVersion?: string | null;
+    executionTimeoutSeconds?: number | null;
     status: TaskStatus;
     createdBy: string;
     /** New multi-repository field. */
@@ -741,14 +753,17 @@ export class PlatformStore {
     return this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO tasks (id, tenant_id, title, description, status, created_by, repository_json, idempotency_key, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO tasks (id, tenant_id, title, description, occurred_at, rom_version, execution_timeout_seconds, status, created_by, repository_json, idempotency_key, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
           input.tenantId,
           input.title,
           input.description,
+          input.occurredAt ?? null,
+          input.romVersion ?? null,
+          input.executionTimeoutSeconds ?? null,
           input.status,
           input.createdBy,
           serializeRepositories(repositories),
@@ -821,6 +836,9 @@ export class PlatformStore {
     const columns: Record<string, string> = {
       title: "title",
       description: "description",
+      occurredAt: "occurred_at",
+      romVersion: "rom_version",
+      executionTimeoutSeconds: "execution_timeout_seconds",
       status: "status",
       repository: "repository_json",
       repositories: "repository_json",

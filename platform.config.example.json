@@ -18,7 +18,7 @@
   },
   "maxAttachmentBytes": 1073741824,
   "maxActiveExecutions": 16,
-  "defaultExecutionTimeoutSec": 1800,
+  "defaultExecutionTimeoutSec": 3600,
   "maxAttempts": 2,
   "leaseSeconds": 120,
   "summaryMode": "agent",

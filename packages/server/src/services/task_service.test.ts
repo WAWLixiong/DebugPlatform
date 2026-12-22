@@ -108,6 +108,7 @@ describe("TaskService repositories", () => {
     const { task, created } = tasks.create(actor, {
       title: "multi repo issue",
       description: "desc",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       repositories,
     });
     expect(created).toBe(true);
@@ -118,6 +119,7 @@ describe("TaskService repositories", () => {
   it("still accepts the legacy single repository field on create", () => {
     const { task } = tasks.create(actor, {
       title: "legacy repo issue",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       repository: { url: "https://example.com/legacy.git", branch: "main" },
     });
     expect(task.repositories).toEqual([
@@ -129,6 +131,7 @@ describe("TaskService repositories", () => {
   it("replaces, adds and clears repositories while editing a draft", () => {
     const { task } = tasks.create(actor, {
       title: "draft",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       repositories: [{ url: "https://example.com/a.git" }],
     });
     const added = tasks.updateDraft(actor, task.id, {
@@ -156,15 +159,86 @@ describe("TaskService repositories", () => {
     expect(() =>
       tasks.create(actor, {
         title: "bad repos",
+        occurredAt: "2026-12-22T10:00:00.000Z",
         repositories: [{ url: "https://example.com/a.git" }, { url: "https://example.com/a.git" }],
       }),
     ).toThrow(/重复/);
     expect(() =>
       tasks.create(actor, {
         title: "bad repo",
+        occurredAt: "2026-12-22T10:00:00.000Z",
         repositories: [{ url: "ftp://example.com/a.git" }],
       }),
     ).toThrow(/repositories\[0\]\.url/);
+  });
+});
+
+describe("TaskService task metadata", () => {
+  it("requires a valid occurredAt and validates optional ROM version and timeout", () => {
+    expect(() => tasks.create(actor, { title: "no time" })).toThrow(/问题发生时间点/);
+    expect(() =>
+      tasks.create(actor, { title: "bad time", occurredAt: "not-a-date" }),
+    ).toThrow(/问题发生时间点/);
+    expect(() =>
+      tasks.create(actor, {
+        title: "bad rom",
+        occurredAt: "2026-12-22T10:00:00.000Z",
+        romVersion: "x".repeat(121),
+      }),
+    ).toThrow(/ROM/);
+    expect(() =>
+      tasks.create(actor, {
+        title: "bad timeout zero",
+        occurredAt: "2026-12-22T10:00:00.000Z",
+        executionTimeoutSeconds: 0,
+      }),
+    ).toThrow(/运行执行时长/);
+    expect(() =>
+      tasks.create(actor, {
+        title: "bad timeout max",
+        occurredAt: "2026-12-22T10:00:00.000Z",
+        executionTimeoutSeconds: 86401,
+      }),
+    ).toThrow(/运行执行时长/);
+
+    const { task } = tasks.create(actor, {
+      title: "metadata",
+      occurredAt: "2026-12-22T10:00:00+08:00",
+      romVersion: "  HarmonyOS 5.0  ",
+      executionTimeoutSeconds: 5400,
+    });
+    expect(task.occurredAt).toBe("2026-12-22T02:00:00.000Z");
+    expect(task.romVersion).toBe("HarmonyOS 5.0");
+    expect(task.executionTimeoutSeconds).toBe(5400);
+
+    const updated = tasks.updateDraft(actor, task.id, {
+      romVersion: "   ",
+      executionTimeoutSeconds: null,
+    });
+    expect(updated.task.romVersion).toBeNull();
+    expect(updated.task.executionTimeoutSeconds).toBeNull();
+    expect(() => tasks.updateDraft(actor, task.id, { occurredAt: "" })).toThrow(/问题发生时间点/);
+  });
+
+  it("plans executions using the per-task timeout override", async () => {
+    const { task } = tasks.create(actor, {
+      title: "timeout override",
+      occurredAt: "2026-12-22T10:00:00.000Z",
+      executionTimeoutSeconds: 720,
+    });
+    const started = await tasks.start(actor, task.id);
+    expect(started.executions.length).toBeGreaterThan(0);
+    expect(started.executions.every((exec) => exec.timeoutSeconds === 720)).toBe(true);
+  });
+
+  it("uses the 3600s platform default when the task does not specify a timeout", async () => {
+    const { task } = tasks.create(actor, {
+      title: "default timeout",
+      occurredAt: "2026-12-22T10:00:00.000Z",
+    });
+    const started = await tasks.start(actor, task.id);
+    expect(started.executions.length).toBeGreaterThan(0);
+    expect(started.executions.every((exec) => exec.timeoutSeconds === 3600)).toBe(true);
   });
 });
 
@@ -194,6 +268,7 @@ describe("TaskService multi-round workflow", () => {
     const { task } = tasks.create(actor, {
       title,
       description: "初始描述",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       items: [{ category: "general", content: { description: "初始条目" } }],
     });
     await tasks.start(actor, task.id);
@@ -321,13 +396,13 @@ describe("TaskService multi-round workflow", () => {
     tasks.fallbackDeterministic(task.id, "round1");
     const round1Execs = store.listExecutionsByTask(task.id);
 
-    await expect(tasks.rerun(actor, task.id, {})).rejects.toMatchObject({ status: 400 });
     createAttachment("att-new");
     createAttachment("att-other");
     createAttachment("att-bad", { scanStatus: "blocked" });
     const { task: other } = tasks.create(actor, {
       title: "other",
       description: "",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       items: [{ category: "general", content: { description: "y" } }],
     });
     store.syncTaskAttachments(other.id, "t1", ["att-other"]);
@@ -336,9 +411,6 @@ describe("TaskService multi-round workflow", () => {
     ).rejects.toMatchObject({ status: 409 });
     await expect(
       tasks.rerun(actor, task.id, { supplement: "x", attachment_ids: ["att-bad"] }),
-    ).rejects.toMatchObject({ status: 400 });
-    await expect(
-      tasks.rerun(actor, task.id, { attachment_ids: [] }),
     ).rejects.toMatchObject({ status: 400 });
 
     executionsMock.cancelForTask.mockClear();
@@ -421,10 +493,62 @@ describe("TaskService multi-round workflow", () => {
     expect(detail.telemetry.reportCount).toBe(2);
   });
 
+  it("reruns a failed task without supplement or attachments as a new round", async () => {
+    const task = await startTask("失败无补充重跑");
+    store.updateTask(task.id, {
+      status: "failed",
+      finishedAt: Date.now(),
+      error: "环境问题：agent 命令不存在",
+    });
+    const round1Execs = store.listExecutionsByTask(task.id);
+    executionsMock.cancelForTask.mockClear();
+
+    const rerun = await tasks.rerun(actor, task.id, {});
+    expect(executionsMock.cancelForTask).toHaveBeenCalledWith(
+      task.id,
+      actor,
+      expect.stringContaining("round 2"),
+    );
+    expect(rerun.task.status).toBe("running");
+    expect(rerun.task.currentRound).toBe(2);
+    expect(rerun.task.supplementCount).toBe(0);
+    expect(rerun.task.rerunCount).toBe(1);
+    expect(rerun.task.error).toBeNull();
+    expect(rerun.task.finishedAt).toBeNull();
+    expect((rerun.task.items ?? []).filter((item) => item.category === "supplement")).toHaveLength(0);
+    expect(rerun.executions.filter((exec) => exec.round === 1)).toHaveLength(round1Execs.length);
+    const round2Execs = rerun.executions.filter((exec) => exec.round === 2);
+    expect(round2Execs.length).toBeGreaterThan(0);
+    expect(round2Execs.every((exec) => exec.round === 2)).toBe(true);
+
+    const taskEventTypes = rerun.events.filter((event) => event.source === "task").map((event) => event.eventType);
+    expect(taskEventTypes).not.toContain("task.supplement_added");
+    const requested = rerun.events.find((event) => event.eventType === "task.rerun_requested");
+    const started = rerun.events.find((event) => event.eventType === "task.rerun_started");
+    expect(requested?.payload).toMatchObject({ round: 2, withoutSupplement: true });
+    expect(started?.payload).toMatchObject({ round: 2, withoutSupplement: true });
+    expect(requested!.id).toBeLessThan(started!.id);
+
+    const audits = store.listAudit({ tenantId: "t1", action: "task.rerun" });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!.detail).toMatchObject({
+      round: 2,
+      fromRound: 1,
+      supplementLength: 0,
+      newAttachmentIds: [],
+      withoutSupplement: true,
+      executionCount: round2Execs.length,
+    });
+    expect(rerun.telemetry.currentRound).toBe(2);
+    expect(rerun.telemetry.roundStats).toHaveLength(2);
+    expect(rerun.telemetry.marks.some((mark) => mark.type === "task.rerun_started" && mark.round === 2)).toBe(true);
+  });
+
   it("only allows rerun from awaiting_confirmation or failed and allows cancelling awaiting_confirmation", async () => {
     const { task } = tasks.create(actor, {
       title: "状态限制",
       description: "",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       items: [{ category: "general", content: { description: "x" } }],
     });
     await expect(tasks.rerun(actor, task.id, { supplement: "x" })).rejects.toMatchObject({ status: 409 });
@@ -457,6 +581,7 @@ describe("TaskService multi-round workflow", () => {
     const { task } = tasks.create(actor, {
       title: "取消草稿",
       description: "before",
+      occurredAt: "2026-12-22T10:00:00.000Z",
       repositories: [{ url: "https://example.com/a.git" }],
       items: [{ category: "general", content: { description: "x" } }],
     });
